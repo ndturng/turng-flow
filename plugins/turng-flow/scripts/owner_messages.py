@@ -1,4 +1,4 @@
-"""Print every message the owner typed or chose in this project's Claude Code sessions, one JSON per line.
+"""Print every message the owner typed or chose in this project's Claude Code and Codex sessions, one JSON per line.
 
   owner_messages.py                 all owner messages
   owner_messages.py --before <ts>   the end of the agent reply just before the owner message at <ts>,
@@ -20,6 +20,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from transcripts import events, transcript_dir  # noqa: E402
+
+import codex_transcripts  # noqa: E402
 
 AGENT_TAIL = 3000
 ARCHIVE = ".turng-flow/owner-messages.jsonl"
@@ -51,21 +53,26 @@ def archive(repo: Path) -> Path:
     return path
 
 
-def owner_messages(repo: Path, with_agent: bool = False):
-    found = list(transcript_messages(repo, with_agent))
+def identity(msg: dict):
+    return msg.get("source", "claude"), msg["session"], msg["ts"], msg["text"]
+
+
+def owner_messages(repo: Path, with_agent: bool = False, *, include_codex: bool = False):
+    found = list(transcript_messages(repo, with_agent, include_codex=include_codex))
     path = archive(repo)
     kept = []
     if path.exists():
         kept = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    known = {(m["session"], m["ts"], m["text"]) for m in kept}
-    new = [m for m in found if (m["session"], m["ts"], m["text"]) not in known]
+    if not include_codex:
+        kept = [m for m in kept if m.get("source", "claude") == "claude"]
+    live = {identity(m): m for m in found}
+    saved = {identity(m): m for m in kept}
+    new = [msg for key, msg in live.items() if key not in saved]
     if new:
         with path.open("a", encoding="utf-8") as f:
             for m in new:
                 f.write(json.dumps({k: v for k, v in m.items() if k != "agent_before"}, ensure_ascii=False) + "\n")
-    live = {(m["session"], m["ts"], m["text"]) for m in found}
-    yield from sorted(found + [m for m in kept if (m["session"], m["ts"], m["text"]) not in live],
-                      key=lambda m: m["ts"])
+    yield from sorted((saved | live).values(), key=lambda m: m["ts"])
 
 
 def earliest(messages: list[dict]) -> str:
@@ -73,33 +80,40 @@ def earliest(messages: list[dict]) -> str:
     return min((m["ts"][:10] for m in messages), default="")
 
 
-def transcript_messages(repo: Path, with_agent: bool = False):
-    last_agent = ""
+def transcript_messages(repo: Path, with_agent: bool = False, *, include_codex: bool = False):
+    last_agent = {}
     evts = []
-    for checkout in checkouts(repo):
+    paths = checkouts(repo)
+    for checkout in paths:
         evts += events(transcript_dir(checkout))
+    if include_codex:
+        evts.extend(codex_transcripts.events(paths))
     evts.sort(key=lambda e: e["time"])
     for e in evts:
+        source = e.get("source", "claude")
+        key = (source, e["session"])
         if e["kind"] == "agent":
-            last_agent = e["text"]
+            last_agent[key] = e["text"][-AGENT_TAIL:]
             continue
         if e["kind"] not in ("owner", "dialog"):
             continue
-        msg = {"session": e["session"], "ts": e["time"].isoformat(), "text": e["text"],
+        msg = {"source": source, "session": e["session"], "ts": e["time"].isoformat(), "text": e["text"],
                "kind": "message" if e["kind"] == "owner" else "dialog"}
         if e["kind"] == "dialog":
             msg["question"] = e["question"]
         if with_agent and e["kind"] == "owner":
-            msg["agent_before"] = last_agent[-AGENT_TAIL:]
+            msg["agent_before"] = last_agent.get(key, "")
         yield msg
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--before":
-        for msg in owner_messages(repo_root(), with_agent=True):
-            if msg["ts"].startswith(sys.argv[2]) and msg["kind"] == "message":
-                print(f"--- AGENT TEXT just before {msg['ts']} (not a source) ---\n{msg['agent_before']}\n"
+        for msg in owner_messages(repo_root(), with_agent=True, include_codex=True):
+            ref = "/".join(identity(msg)[:3])
+            query = sys.argv[2].removeprefix("owner-ref=")
+            if (query == ref or msg["ts"].startswith(query)) and msg["kind"] == "message":
+                print(f"--- AGENT TEXT just before {msg['ts']} (not a source) ---\n{msg.get('agent_before') or '[preceding reply unavailable]'}\n"
                       f"--- OWNER ---\n{msg['text']}\n")
         sys.exit(0)
-    for msg in owner_messages(repo_root()):
+    for msg in owner_messages(repo_root(), include_codex=True):
         print(json.dumps(msg, ensure_ascii=False))
