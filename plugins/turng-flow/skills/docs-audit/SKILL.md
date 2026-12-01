@@ -73,7 +73,7 @@ Call a new reviewer and check everything again (step 3) when any of these holds:
 
 ## Limits (tell the owner when relevant)
 
-- The script reads only the Claude Code session transcripts on this machine (`~/.claude/projects/<project path with every non-alphanumeric character as "-">/*.jsonl`). A decision the owner made elsewhere (spoken, another machine, a deleted session) shows as `MISSING` even if it is real.
+- The quote checker reads this project’s local Claude Code and Codex conversations. If several messages match a quote, it reports AMBIGUOUS. Read the preceding question in the same session, then cite the matching message using the owner-ref printed by the checker.
 - `FOUND` only proves the owner once typed those exact words. It does not prove the sentence uses them in the right context, or that the owner did not change their mind later; the reviewer reads the owner's messages around that time to judge this (`${CLAUDE_PLUGIN_ROOT}/scripts/owner_messages.py` prints every owner message as one JSON per line).
 - A sentence the agent wrote in its own words and attributed to the owner, without `*"..."*` and without the word "owner", is invisible to the script. Only the reviewer can catch it.
 - The reviewer is also a model and can be wrong. Every conclusion it gives includes `file:line` or the command it ran, so the owner can check it.

@@ -54,12 +54,23 @@ def added_lines(base: str, head: str, files: list[str]) -> list[tuple[str, str]]
     return lines
 
 
-def find(quote: str, messages: list[dict]) -> dict | None:
-    fragments = [f for f in (norm(p) for p in ELLIPSIS.split(quote)) if len(f) >= MIN_FRAGMENT] or [norm(quote)]
+REFERENCE = re.compile(r"owner-ref=(claude|codex)/([\w-]+)/([\dT:.+-]+Z?)")
+
+
+def matches(quote: str, messages: list[dict], exact_short: bool = True):
+    target = norm(quote)
+    fragments = [f for f in (norm(p) for p in ELLIPSIS.split(quote)) if len(f) >= MIN_FRAGMENT] or [target]
     for msg in messages:
-        if all(fragment in msg["norm"] for fragment in fragments):
-            return msg
-    return None
+        if exact_short and len(target) < MIN_FRAGMENT:
+            if target == msg["norm"]:
+                yield msg
+        elif all(fragment in msg["norm"] for fragment in fragments):
+            yield msg
+
+
+def find(quote: str, messages: list[dict]) -> dict | None:
+    """Keep the backlog validator's existing substring lookup."""
+    return next(matches(quote, messages, exact_short=False), None)
 
 
 def nearest(quote: str, messages: list[dict]) -> tuple[float, dict | None]:
@@ -82,26 +93,40 @@ def main() -> int:
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
 
-    messages = [{**m, "norm": norm(m["text"])} for m in owner_messages(repo_root())]
+    messages = [{**m, "norm": norm(m["text"])} for m in owner_messages(repo_root(), include_codex=True)]
     if not messages:
         print("NO owner messages could be read (session transcripts missing?); no conclusion is possible.")
         return 2
 
-    seen, missing, gone, total, unquoted = set(), 0, 0, 0, []
+    missing, gone, total, unquoted = 0, 0, 0, []
     oldest = earliest(messages)
     base = args.base or default_branch(repo_root())
     for path, line in added_lines(base, args.head, args.files or DEFAULT_FILES):
         if ATTRIBUTION.search(line) and not QUOTE.search(line):
             unquoted.append((path, line.strip()))
         for quote in QUOTE.findall(line):
-            if (path, quote) in seen:
+            refs = REFERENCE.findall(line)
+            candidates = messages
+            if "owner-ref=" in line and len(refs) != 1:
+                missing += 1
+                print(f"INVALID REFERENCE  {path}: expected one owner-ref=source/session/timestamp")
+                total += 1
                 continue
-            seen.add((path, quote))
+            if refs:
+                candidates = [m for m in messages
+                              if (m.get("source", "claude"), m["session"], m["ts"]) in refs]
             total += 1
-            hit = find(quote, messages)
-            if hit:
-                print(f"FOUND    {path}: \"{quote[:90]}\"\n         -> owner {hit['kind']} {hit['ts']} session {hit['session'][:8]}")
-            elif (dated := re.search(re.escape(quote) + r'"\*.*?\((\d{4}-\d{2}-\d{2})', line)) \
+            hits = list(matches(quote, candidates))
+            if len(hits) > 1:
+                missing += 1
+                print(f'AMBIGUOUS  {path}: "{quote[:90]}" ({len(hits)} messages); check the preceding question')
+                for m in hits:
+                    print(f'         -> owner-ref={m.get("source", "claude")}/{m["session"]}/{m["ts"]}')
+                continue
+            if hits:
+                hit = hits[0]
+                print(f"FOUND    {path}: \"{quote[:90]}\"\n         -> owner {hit['kind']} {hit['ts']} owner-ref={hit.get('source', 'claude')}/{hit['session']}/{hit['ts']}")
+            elif not refs and (dated := re.search(re.escape(quote) + r'"\*.*?\((\d{4}-\d{2}-\d{2})', line)) \
                     and dated.group(1) < oldest:
                 gone += 1
                 print(f"DELETED  {path}: \"{quote[:90]}\" ({dated.group(1)}) is older than the oldest owner message "
