@@ -1,0 +1,17 @@
+{
+  "name": "turng-flow",
+  "version": "0.1.12",
+  "description": "Owner-supervised agent workflow: working rules loaded at session start, plus skills for backlog, decision history, and task records.",
+  "author": {
+    "name": "ndturng"
+  },
+  "repository": "https://github.com/ndturng/turng-flow",
+  "skills": [
+    "./skills",
+    "./.codex-plugin/skills"
+  ],
+  "hooks": [
+    "./hooks/hooks.json",
+    "./.codex-plugin/hooks.json"
+  ]
+}
