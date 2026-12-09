@@ -18,7 +18,8 @@ Shell commands are checked for signs of writing files; that check cannot see eve
 so plan_check.py also compares git status at the end of each turn in plan mode.
 
 In plan mode the agent may invoke only turng-flow skills with the Skill tool; a command the owner types
-does not go through this hook. Known limits of the shell
+does not go through this hook. While the current task's QUESTIONS.tsv has a question todo or asked
+(questions.py), the hook blocks the Agent tool and edits to TASK_SPEC.md and code. Known limits of the shell
 check in work mode: a command that reaches the plugin repository only through a relative path or a quoted
 "$HOME" passes; a command that only names the plugin repository (a read with a redirect to /tmp, a commit
 message) is denied.
@@ -35,6 +36,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from mode import current_mode, project_root, state_dir  # noqa: E402
+from questions import open_questions  # noqa: E402
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 DECISION_LOGS = ["agent-workspace/BACKLOG.md", "agent-workspace/HISTORY.tsv", "agent-workspace/tasks/*/TASK_SPEC.md"]
@@ -207,6 +209,14 @@ def deny(reason: str) -> None:
     sys.exit(0)
 
 
+def block_on_open_questions(action: str) -> None:
+    ids = open_questions(project_root())
+    if ids:
+        deny(f"turng-flow: the current task has open questions ({', '.join(ids)}) in QUESTIONS.tsv; {action} waits "
+             "until each is closed. Close each with `questions.py answer <id> --source owner:<time> --quote "
+             "\"<the owner's words>\"` or `questions.py drop <id> --reason \"<reason>\"`.")
+
+
 def main() -> None:
     data = json.load(sys.stdin)
     tool = data.get("tool_name", "")
@@ -216,6 +226,8 @@ def main() -> None:
     if tool in EDIT_TOOLS:
         rel = relative(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
         if allowed(rel, mode):
+            if not Path(rel).is_absolute() and (kind(rel) == "code" or fnmatch.fnmatch(rel, DECISION_LOGS[2])):
+                block_on_open_questions(f"changing {rel}")
             skill = required_skill(rel)
             if skill:
                 require_skill(skill, rel, data.get("transcript_path"))
@@ -232,6 +244,10 @@ def main() -> None:
                  "when the owner agrees, ask the owner to run /turng-flow:work-mode.")
         deny(f"turng-flow work mode: {rel} is a {k.replace('-', ' ')} file and cannot be changed in work mode. "
              "If it needs to change, stop and ask the owner to run /turng-flow:plan-mode.")
+
+    if tool == "Agent":
+        block_on_open_questions("spawning a subagent")
+        return
 
     if tool == "Skill" and mode == "plan":
         skill = str(tool_input.get("skill", ""))

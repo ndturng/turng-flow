@@ -121,10 +121,15 @@ def row_problems(row: dict) -> list[str]:
     if not owner_texts and any(p.startswith(SOURCE_DELETED) for p in source_errors):
         quotes = []
     for quote in quotes:
-        fragments = [f for f in (norm(p) for p in ELLIPSIS.split(quote)) if len(f) >= MIN_FRAGMENT] or [norm(quote)]
-        if not any(all(f in text for f in fragments) for text in owner_texts):
-            problems.append(f"quote \"{quote[:60]}\" is not in the owner message at the cited time")
+        problems += quote_problems(quote, owner_texts)
     return problems
+
+
+def quote_problems(quote: str, owner_texts: list[str]) -> list[str]:
+    fragments = [f for f in (norm(p) for p in ELLIPSIS.split(quote)) if len(f) >= MIN_FRAGMENT] or [norm(quote)]
+    if any(all(f in text for f in fragments) for text in owner_texts):
+        return []
+    return [f"quote \"{quote[:60]}\" is not in the owner message at the cited time"]
 
 
 def check(base: str) -> int:

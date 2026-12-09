@@ -14,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 
 SECTIONS = ["rule_violations", "outside_approach", "corrections", "subagents_and_steps",
-            "rule_files_without_approval", "decision_logs_in_work_mode"]
+            "rule_files_without_approval", "decision_logs_in_work_mode", "token_use", "question_checklist"]
 QUOTE_FIELDS = ["quote", "owner_quote", "agent_quote"]
 CATEGORIES = ["analyze-solve", "review-own-work", "self-critique", "context-intent", "verify-reality", "scope",
               "owner-agent-split", "owner-pace", "clear-communication", "usable-handoff", "traceability",
