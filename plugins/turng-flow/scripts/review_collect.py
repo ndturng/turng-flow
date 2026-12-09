@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -112,6 +114,95 @@ def conversation(evts: list[dict]) -> list[str]:
     return out
 
 
+UNITS = {"input_tokens": 1, "cache_read_input_tokens": 0.1, "cache_creation_input_tokens": 1.25, "output_tokens": 5}
+HOOK_BLOCK = re.compile(r"^PreToolUse:\S+ hook")
+
+
+def context(usage: dict) -> int:
+    return sum(usage.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+
+
+def records(path: Path, since, until):
+    for line in path.open(encoding="utf-8"):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not rec.get("timestamp"):
+            continue
+        t = parse_time(rec["timestamp"])
+        if (since and t <= since) or (until and t > until):
+            continue
+        yield t, rec
+
+
+def transcript_use(path: Path, since, until) -> dict | None:
+    """Model calls, context sizes, hook blocks, file operations and resumes of one transcript in the period."""
+    calls: dict[str, dict] = {}
+    blocks, resumes, ops = 0, [], Counter()
+    for t, rec in records(path, since, until):
+        msg = rec.get("message") or {}
+        content = msg.get("content") if isinstance(msg.get("content"), list) else []
+        if rec.get("type") == "assistant" and msg.get("id") and msg.get("usage"):
+            calls[msg["id"]] = msg["usage"]
+            if resumes and resumes[-1][1] is None:
+                resumes[-1][1] = context(msg["usage"])
+        if rec.get("type") == "assistant":
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    inp = block.get("input") or {}
+                    target = inp.get("file_path") or inp.get("notebook_path") or inp.get("path")
+                    if target:
+                        ops[(block.get("name", ""), str(target))] += 1
+        if rec.get("type") == "user":
+            if (rec.get("origin") or {}).get("kind") == "coordinator":
+                resumes.append([t, None])
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    content = block.get("content")
+                    text = content if isinstance(content, str) else " ".join(
+                        b.get("text", "") for b in content or [] if isinstance(b, dict))
+                    blocks += bool(HOOK_BLOCK.match(text))
+    if not calls:
+        return None
+    contexts = [context(u) for u in calls.values()]
+    units = sum((u.get(k) or 0) * w for u in calls.values() for k, w in UNITS.items())
+    return {"calls": len(calls), "avg": sum(contexts) // len(contexts), "max": max(contexts), "units": round(units),
+            "blocks": blocks, "resumes": resumes, "ops": ops}
+
+
+def token_use(folder: Path, sessions: set[str], since, until) -> str:
+    rows, ops, resumes = [], Counter(), []
+    for sid in sorted(sessions):
+        found = [(sid[:8], folder / f"{sid}.jsonl")]
+        for sub in sorted((folder / sid / "subagents").glob("agent-*.jsonl")):
+            meta = sub.with_suffix(".meta.json")
+            try:
+                what = json.loads(meta.read_text(encoding="utf-8")).get("description", "")
+            except (OSError, ValueError):
+                what = ""
+            found.append((f"{sid[:8]}/{sub.stem}" + (f" ({what})" if what else ""), sub))
+        for name, path in found:
+            use = transcript_use(path, since, until) if path.exists() else None
+            if not use:
+                continue
+            rows.append(f"| {name} | {use['calls']} | {use['avg']} | {use['max']} | {use['units']} | {use['blocks']} |")
+            ops.update({(name.split(" (")[0], *k): v for k, v in use["ops"].items()})
+            resumes += [f"- {name}: resumed {t.isoformat(timespec='seconds')}, context then: "
+                        f"{size if size is not None else '(no model call after it)'}" for t, size in use["resumes"]]
+    if not rows:
+        return "(no model calls found)"
+    top = [f"- {n}x {tool} {target} ({who})" for (who, tool, target), n in ops.most_common(10) if n > 1]
+    return "\n".join([
+        "Context = input + cache read + cache write tokens of one model call. Units are an estimate of cost, "
+        "weighted input 1, cache read 0.1, cache write 1.25, output 5.",
+        "", "| transcript | model calls | average context | largest context | units (estimate) | hook-blocked |",
+        "|---|---|---|---|---|---|", *rows,
+        "", "### Most repeated operations (tool + file)", *(top or ["(none repeated)"]),
+        "", "### Subagent resumes", *(resumes or ["(none)"]),
+    ])
+
+
 def list_sessions(evts: list[dict], limit: int) -> None:
     by_session: dict[str, list[dict]] = {}
     for e in evts:
@@ -188,6 +279,8 @@ def main() -> None:
         "\n## Subagent calls\n", "\n".join(f"- {e['time'].isoformat(timespec='seconds')} {e['text']}" for e in subagents) or "(none)",
         "\n## Skill calls\n", "\n".join(f"- {e['time'].isoformat(timespec='seconds')} {e['text']}" for e in skills) or "(none)",
         "\n## Git changes\n", git_changes(root, since, until),
+        "\n## Token use\n", token_use(folder, {session_id} if session_id else {e["session"] for e in evts},
+                                       since, until),
     ]
     header_text = "\n".join(header)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
