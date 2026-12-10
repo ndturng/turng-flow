@@ -65,6 +65,9 @@ def owner_messages(repo: Path, with_agent: bool = False, *, include_codex: bool 
         kept = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not include_codex:
         kept = [m for m in kept if m.get("source", "claude") == "claude"]
+    else:
+        untyped = set(codex_transcripts.untyped_sessions())
+        kept = [m for m in kept if not (m.get("source") == "codex" and m["session"] in untyped)]
     live = {identity(m): m for m in found}
     saved = {identity(m): m for m in kept}
     new = [msg for key, msg in live.items() if key not in saved]

@@ -5,6 +5,9 @@ from pathlib import Path
 
 from transcripts import parse_time
 
+# Sessions a person typed in. `exec` sessions carry prompts an agent sent, so they are not owner words.
+TYPED_SOURCES = ("vscode", "cli")
+
 
 def owner_text(block):
     text = block.get("text", "").strip()
@@ -25,7 +28,8 @@ def rollout(path, checkouts):
         if (first.get("type") != "session_meta" or not meta.get("id")
                 or not meta.get("cwd") or Path(meta["cwd"]).resolve() not in checkouts
                 or meta.get("thread_source") not in (None, "user")
-                or isinstance(meta.get("source"), dict)):
+                or meta.get("source") not in TYPED_SOURCES
+                or meta.get("originator") == "Claude Code"):
             return
         for line in stream:
             try:
@@ -46,12 +50,28 @@ def rollout(path, checkouts):
                 continue
 
 
-def events(checkouts):
-    roots = {p.resolve() for p in checkouts}
+def rollout_paths():
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     for folder in ("sessions", "archived_sessions"):
-        for path in (home / folder).rglob("rollout-*.jsonl"):
-            try:
-                yield from rollout(path, roots)
-            except (FileNotFoundError, ValueError):
-                continue
+        yield from (home / folder).rglob("rollout-*.jsonl")
+
+
+def events(checkouts):
+    roots = {p.resolve() for p in checkouts}
+    for path in rollout_paths():
+        try:
+            yield from rollout(path, roots)
+        except (FileNotFoundError, ValueError):
+            continue
+
+
+def untyped_sessions():
+    """Ids of Codex sessions nobody typed in, so messages archived from them before this filter are dropped."""
+    for path in rollout_paths():
+        try:
+            with path.open(encoding="utf-8") as stream:
+                meta = json.loads(next(stream, "{}")).get("payload", {})
+        except (OSError, ValueError):
+            continue
+        if meta.get("id") and (meta.get("source") not in TYPED_SOURCES or meta.get("originator") == "Claude Code"):
+            yield meta["id"]
