@@ -1,10 +1,11 @@
 """Hand work to Codex from Claude, and log every hand-off (skill turng-flow:codex-delegate).
 
-  codex_run.py check                                     Codex installed, logged in, and answering
-  codex_run.py run --kind read|write --brief FILE [--resume] [--task TASK-xxx]
+  codex_run.py check                                     Codex installed, logged in, answering; disk not full
+  codex_run.py run --kind read|write --brief FILE [--resume ID] [--task TASK-xxx]
   codex_run.py skip --reason TEXT [--task TASK-xxx]      Claude did the work instead of Codex
   codex_run.py note ID --caught TEXT --lesson TEXT       what Claude found when checking the run
   codex_run.py lessons                                   lessons for the next brief, newest first
+  codex_run.py stats [--task TASK-xxx]                   runs, Codex tokens and seconds per task
 
 Log: <project>/agent-workspace/codex-log.tsv. Codex's last message of each run:
 <project>/agent-workspace/codex-runs/<id>.md.
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -25,9 +27,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mode import current_mode, git_status, project_root  # noqa: E402
 
 COLUMNS = ["id", "date", "task", "kind", "resumed", "seconds", "codex_tokens", "exit",
-           "files_changed", "caught", "lesson", "fallback_reason"]
+           "files_changed", "caught", "lesson", "fallback_reason", "session"]
 SANDBOX = {"read": "read-only", "write": "workspace-write"}
 PROBE = "Reply with the single word: ok"
+MIN_FREE_BYTES = 1 * 1024**3
 
 
 def log_path(root: Path) -> Path:
@@ -62,7 +65,10 @@ def append(root: Path, **fields) -> str:
     return row_id
 
 
-def check() -> tuple[bool, str]:
+def check(root: Path) -> tuple[bool, str]:
+    free = shutil.disk_usage(root).free
+    if free < MIN_FREE_BYTES:
+        return False, f"disk almost full: {free / 1024**3:.1f} GB free, Codex needs at least 1 GB"
     try:
         version = subprocess.run(["codex", "--version"], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
@@ -104,18 +110,29 @@ def tokens_used(output: str) -> str:
     return match.group(1).replace(",", "").replace(".", "") if match else ""
 
 
+def session_id(output: str) -> str:
+    match = re.search(r"session id:\s*(\S+)", output)
+    return match.group(1) if match else ""
+
+
 def run(args, root: Path) -> int:
     mode = current_mode(root / ".turng-flow")
     if args.kind == "write" and mode != "work":
         print(f"REFUSED: a write run needs turng-flow work mode; the mode is {mode}.")
         return 2
+    session = ""
+    if args.resume:
+        session = next((r.get("session", "") for r in read_rows(root) if r["id"] == args.resume), "")
+        if not session:
+            print(f"REFUSED: run {args.resume} has no Codex session id in the log; start a fresh run instead.")
+            return 2
     brief = Path(args.brief).read_text(encoding="utf-8")
     runs = root / "agent-workspace" / "codex-runs"
     runs.mkdir(parents=True, exist_ok=True)
     out_file = runs / "pending.md"
     sandbox = SANDBOX[args.kind]
-    if args.resume:
-        cmd = ["codex", "exec", "resume", "--last", "-c", f'sandbox_mode="{sandbox}"', "-o", str(out_file), brief]
+    if session:
+        cmd = ["codex", "exec", "resume", session, "-c", f'sandbox_mode="{sandbox}"', "-o", str(out_file), brief]
     else:
         cmd = ["codex", "exec", "--sandbox", sandbox, "-o", str(out_file), brief]
     before = snapshot(root)
@@ -123,9 +140,11 @@ def run(args, root: Path) -> int:
     result = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     seconds = round(time.monotonic() - start)
     files = [f for f in changed_files(before, snapshot(root)) if not f.startswith("agent-workspace/codex-")]
+    output = result.stdout + result.stderr
     row_id = append(root, task=args.task or "-", kind=args.kind, resumed="yes" if args.resume else "no",
-                    seconds=seconds, codex_tokens=tokens_used(result.stdout + result.stderr),
-                    exit=result.returncode, files_changed=" ".join(files) or "none")
+                    seconds=seconds, codex_tokens=tokens_used(output),
+                    exit=result.returncode, files_changed=" ".join(files) or "none",
+                    session=session or session_id(output))
     final = out_file.read_text(encoding="utf-8") if out_file.exists() else (result.stdout or result.stderr)[-4000:]
     out_file.unlink(missing_ok=True)
     (runs / f"{row_id}.md").write_text(final, encoding="utf-8")
@@ -161,6 +180,22 @@ def lessons(root: Path) -> int:
     return 0
 
 
+def stats(args, root: Path) -> int:
+    rows = [r for r in read_rows(root) if r["kind"] in SANDBOX and (not args.task or r["task"] == args.task)]
+    number = lambda value: int(value) if value.isdigit() else 0  # noqa: E731
+    for task in dict.fromkeys(r["task"] for r in rows):
+        mine = [r for r in rows if r["task"] == task]
+        split = {k: [r for r in mine if r["resumed"] == ("yes" if k == "resumed" else "no")]
+                 for k in ("fresh", "resumed")}
+        tokens = {k: sum(number(r["codex_tokens"]) for r in v) for k, v in split.items()}
+        print(f"{task}  runs {len(mine)} (fresh {len(split['fresh'])}, resumed {len(split['resumed'])})  "
+              f"codex_tokens {sum(tokens.values())} (fresh {tokens['fresh']}, resumed {tokens['resumed']})  "
+              f"seconds {sum(number(r['seconds']) for r in mine)}")
+    if not rows:
+        print("no Codex runs logged" + (f" for {args.task}" if args.task else ""))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -168,7 +203,7 @@ def main() -> int:
     p_run = sub.add_parser("run")
     p_run.add_argument("--kind", choices=SANDBOX, required=True)
     p_run.add_argument("--brief", required=True)
-    p_run.add_argument("--resume", action="store_true")
+    p_run.add_argument("--resume", metavar="ID", help="the run id whose Codex session to continue")
     p_run.add_argument("--task")
     p_skip = sub.add_parser("skip")
     p_skip.add_argument("--reason", required=True)
@@ -178,10 +213,12 @@ def main() -> int:
     p_note.add_argument("--caught", required=True)
     p_note.add_argument("--lesson", required=True)
     sub.add_parser("lessons")
+    p_stats = sub.add_parser("stats")
+    p_stats.add_argument("--task")
     args = parser.parse_args()
     root = project_root()
     if args.cmd == "check":
-        ok, detail = check()
+        ok, detail = check(root)
         print(("PASS: " if ok else "FAIL: ") + detail)
         return 0 if ok else 1
     if args.cmd == "run":
@@ -192,6 +229,8 @@ def main() -> int:
         return 0
     if args.cmd == "note":
         return note(args, root)
+    if args.cmd == "stats":
+        return stats(args, root)
     return lessons(root)
 
 

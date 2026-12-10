@@ -19,6 +19,8 @@ project's checks. Every hand-off is logged, and the log's lessons shape the next
 ## 1. Check before each hand-off
 
 Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/codex_run.py" check`. It passes only when the Codex CLI is installed, `codex login status` reports a login, and a minimal call answers (an expired plan or used-up quota fails here even when the login looks fine).
+It also fails when the disk holding the project has less than 1 GB free:
+a full disk stops Codex mid-run and can cut the log short.
 If it fails: tell the owner in one line what failed, log it with `codex_run.py skip --reason "<what failed>"`, and do the work with Claude as the turng-flow rules say (`pstack:poteto-agent` for code).
 
 ## 2. Write the brief
@@ -37,7 +39,9 @@ A brief always states:
 
 - Reading job: `codex_run.py run --kind read --brief <file>`. Read-only sandbox, allowed in both modes.
 - Code: `codex_run.py run --kind write --brief <file>`. Refused unless turng-flow is in work mode.
-- A small fix right after a round: add `--resume` (same Codex session). A new round of work (new spec, changed decision) starts a fresh run.
+- A small fix right after a round: add `--resume <id>`, where <id> is the
+  run id `run` printed for that round. The script resumes that run's Codex
+  session, not the most recent one. A new round of work (new spec, changed decision) starts a fresh run.
 Each run appends one row to `agent-workspace/codex-log.tsv` and prints its id.
 
 ## 4. Check the result
@@ -45,13 +49,22 @@ Each run appends one row to `agent-workspace/codex-log.tsv` and prints its id.
 Codex is not trusted on its own word. After each write run:
 - `git status` and the full diff: only files in scope changed, nothing committed;
 - read the diff against the brief and the project rules;
-- run the tests and checks the task needs.
-Send each defect back with `--resume`.
+- run every test and check the task needs (tests, drive scripts,
+  screenshots against the mock) before sending anything back.
+Then send all defects in one fix brief with `--resume <id>`. For each defect
+give the failing command, its output, and the exact expected value or
+string, copied from the spec, the mock, or the test; do not ask Codex
+to work it out. Never send defects one per run.
 
 ## 5. Close the row
 
 After checking, run `codex_run.py note <id> --caught "<defects Claude found, or none>" --lesson "<what the next brief should say, or none>"`.
 A lesson is written as an instruction for a future brief, not as a story.
+
+When a task closes, run `codex_run.py stats --task <TASK-xxx>` and record
+its output in the task's decisions.tsv. Without `--task` it prints one
+line per task, so the owner can see whether later tasks need fewer runs
+and fewer Codex tokens than earlier ones.
 
 ## Improving over sessions
 
