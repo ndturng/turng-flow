@@ -21,7 +21,7 @@ project's checks. Every hand-off is logged, and the log's lessons shape the next
 Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/codex_run.py" check`. It passes only when the Codex CLI is installed, `codex login status` reports a login, and a minimal call answers (an expired plan or used-up quota fails here even when the login looks fine).
 It also fails when the disk holding the project has less than 1 GB free:
 a full disk stops Codex mid-run and can cut the log short.
-If it fails: tell the owner in one line what failed, log it with `codex_run.py skip --reason "<what failed>"`, and do the work with Claude as the turng-flow rules say (`pstack:poteto-agent` for code).
+If it fails: tell the owner in one line what failed, log it with `codex_run.py skip --reason "<what failed>"`, and do the work with Claude as the turng-flow rules say (a Claude subagent for code, as the work-mode rule says).
 
 ## 2. Write the brief
 
@@ -29,16 +29,20 @@ Before writing, run `codex_run.py lessons` and apply what they say.
 A brief always states:
 - the goal, and the files or folders in scope; files outside it are not touched;
 - the project rules that apply (Codex reads `AGENTS.md` and the turng-flow rules itself; name any rule the job is likely to hit);
-- "Use pstack: follow `poteto-mode`" (Codex has the pstack plugin);
+- "Use pstack: follow `poteto-mode`" (Codex has the pstack plugin), only when the owner chose pstack for this task (recorded in the task's `decisions.tsv`); otherwise leave this line out;
 - what Codex cannot do on this machine (for example reach docker), and that Claude will run those steps;
 - for a task: read `HANDOFF.md` first, and update it before reporting the round done;
 - do not commit, do not switch branches;
 - what to report back: files changed, and risks it sees.
 
+## Model and reasoning effort
+
+Before each hand-off, propose a Codex model and a reasoning effort sized to the job, with a one-line reason, and wait for the owner's approval. Pass the approved values to `run` with `--model <model> --effort <effort>`. Never edit `~/.codex/config.toml`: it is shared by every Codex use on the machine. Without the two options, Codex uses the defaults in that file.
+
 ## 3. Run
 
 - Reading job: `codex_run.py run --kind read --brief <file>`. Read-only sandbox, allowed in both modes.
-- Code: `codex_run.py run --kind write --brief <file>`. Refused unless turng-flow is in work mode.
+- Code: `codex_run.py run --kind write --brief <file> --model <model> --effort <effort>`. Refused unless turng-flow is in work mode.
 - A small fix right after a round: add `--resume <id>`, where <id> is the
   run id `run` printed for that round. The script resumes that run's Codex
   session, not the most recent one. A new round of work (new spec, changed decision) starts a fresh run.

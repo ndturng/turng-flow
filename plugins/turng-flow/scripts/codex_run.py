@@ -2,6 +2,7 @@
 
   codex_run.py check                                     Codex installed, logged in, answering; disk not full
   codex_run.py run --kind read|write --brief FILE [--resume ID] [--task TASK-xxx]
+                   [--model MODEL] [--effort EFFORT]     model and reasoning effort the owner approved
   codex_run.py skip --reason TEXT [--task TASK-xxx]      Claude did the work instead of Codex
   codex_run.py note ID --caught TEXT --lesson TEXT       what Claude found when checking the run
   codex_run.py lessons                                   lessons for the next brief, newest first
@@ -27,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mode import current_mode, git_status, project_root  # noqa: E402
 
 COLUMNS = ["id", "date", "task", "kind", "resumed", "seconds", "codex_tokens", "exit",
-           "files_changed", "caught", "lesson", "fallback_reason", "session"]
+           "files_changed", "caught", "lesson", "fallback_reason", "session", "model", "effort"]
 SANDBOX = {"read": "read-only", "write": "workspace-write"}
 PROBE = "Reply with the single word: ok"
 MIN_FREE_BYTES = 1 * 1024**3
@@ -115,6 +116,15 @@ def session_id(output: str) -> str:
     return match.group(1) if match else ""
 
 
+def codex_command(sandbox: str, out_file: Path, brief: str, session: str = "",
+                  model: str | None = None, effort: str | None = None) -> list[str]:
+    choice = (["-m", model] if model else []) + (["-c", f'model_reasoning_effort="{effort}"'] if effort else [])
+    if session:
+        return ["codex", "exec", "resume", session, "-c", f'sandbox_mode="{sandbox}"', *choice,
+                "-o", str(out_file), brief]
+    return ["codex", "exec", "--sandbox", sandbox, *choice, "-o", str(out_file), brief]
+
+
 def run(args, root: Path) -> int:
     mode = current_mode(root / ".turng-flow")
     if args.kind == "write" and mode != "work":
@@ -131,10 +141,7 @@ def run(args, root: Path) -> int:
     runs.mkdir(parents=True, exist_ok=True)
     out_file = runs / "pending.md"
     sandbox = SANDBOX[args.kind]
-    if session:
-        cmd = ["codex", "exec", "resume", session, "-c", f'sandbox_mode="{sandbox}"', "-o", str(out_file), brief]
-    else:
-        cmd = ["codex", "exec", "--sandbox", sandbox, "-o", str(out_file), brief]
+    cmd = codex_command(sandbox, out_file, brief, session, args.model, args.effort)
     before = snapshot(root)
     start = time.monotonic()
     result = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
@@ -144,7 +151,8 @@ def run(args, root: Path) -> int:
     row_id = append(root, task=args.task or "-", kind=args.kind, resumed="yes" if args.resume else "no",
                     seconds=seconds, codex_tokens=tokens_used(output),
                     exit=result.returncode, files_changed=" ".join(files) or "none",
-                    session=session or session_id(output))
+                    session=session or session_id(output),
+                    model=args.model or "default", effort=args.effort or "default")
     final = out_file.read_text(encoding="utf-8") if out_file.exists() else (result.stdout or result.stderr)[-4000:]
     out_file.unlink(missing_ok=True)
     (runs / f"{row_id}.md").write_text(final, encoding="utf-8")
@@ -205,6 +213,8 @@ def main() -> int:
     p_run.add_argument("--brief", required=True)
     p_run.add_argument("--resume", metavar="ID", help="the run id whose Codex session to continue")
     p_run.add_argument("--task")
+    p_run.add_argument("--model", help="Codex model the owner approved, passed as -m")
+    p_run.add_argument("--effort", help="reasoning effort the owner approved, passed as -c model_reasoning_effort=")
     p_skip = sub.add_parser("skip")
     p_skip.add_argument("--reason", required=True)
     p_skip.add_argument("--task")
