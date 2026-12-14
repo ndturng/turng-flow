@@ -58,9 +58,24 @@ def relative(path: str) -> str:
     p = Path(path)
     if p.is_absolute():
         try:
-            return p.resolve().relative_to(project_root()).as_posix()
+            resolved = p.resolve()
+            root = project_root().resolve()
+            plain = resolved.relative_to(root).as_posix()
         except ValueError:
             return p.as_posix()
+        folder = resolved.parent
+        while folder != root:
+            if (folder / ".git").is_file():
+                common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                        cwd=folder, capture_output=True, text=True)
+                project_common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                                cwd=root, capture_output=True, text=True)
+                if (common.returncode == 0 and project_common.returncode == 0
+                        and Path(common.stdout.strip()).resolve() == Path(project_common.stdout.strip()).resolve()):
+                    return resolved.relative_to(folder).as_posix()
+                break
+            folder = folder.parent
+        return plain
     return p.as_posix()
 
 
