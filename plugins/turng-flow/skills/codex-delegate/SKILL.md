@@ -30,10 +30,18 @@ A brief always states:
 - the goal, and the files or folders in scope; files outside it are not touched;
 - the project rules that apply (Codex reads `AGENTS.md` and the turng-flow rules itself; name any rule the job is likely to hit);
 - "Use pstack: follow `poteto-mode`" (Codex has the pstack plugin), only when the owner chose pstack for this task (recorded in the task's `decisions.tsv`); otherwise leave this line out;
-- what Codex cannot do on this machine (for example reach docker), and that Claude will run those steps;
+- where Codex runs: on this machine without a runner, then what it cannot do here (for example reach docker) and that Claude will run those steps; through a runner (section 3), then the checks Codex runs itself before it reports the round done;
 - for a task: read `HANDOFF.md` first, and update it before reporting the round done;
 - do not commit, do not switch branches;
 - what to report back: files changed, and risks it sees.
+
+Every brief for code also carries this checklist:
+- In the task folder, Codex changes only `HANDOFF.md`, and it never edits another task's folder.
+- Every behaviour the owner decided that a user can see gets an entry in the matching feature file of the project's `verify` skill.
+- A new drive script prints its results in the same pass/fail format as the existing scripts in its folder.
+- Layout values (spacing, sizes, colours) are copied from the approved mock, not chosen.
+
+If the project has `agent-workspace/codex-brief-checklist.md`, read it and add its items to the brief.
 
 ## Model and reasoning effort
 
@@ -43,9 +51,11 @@ Before each hand-off, propose a Codex model and a reasoning effort sized to the 
 
 - Reading job: `codex_run.py run --kind read --brief <file>`. Read-only sandbox, allowed in both modes.
 - Code: `codex_run.py run --kind write --brief <file> --model <model> --effort <effort>`. Refused unless turng-flow is in work mode.
+- Runner: when the project's `CLAUDE.md` names a script that runs Codex in a container, add `--runner <script>` to every write run. Codex then runs in that container without sandbox limits and can run the project's checks itself. Without a runner, Codex runs on this machine in its sandbox.
+- Worktree: when the task is in a git worktree, add `--worktree <path>`. Codex works there, and the files changed are read there.
 - A small fix right after a round: add `--resume <id>`, where <id> is the
   run id `run` printed for that round. The script resumes that run's Codex
-  session, not the most recent one. A new round of work (new spec, changed decision) starts a fresh run.
+  session, not the most recent one. It refuses when that session has already used more than 250,000 tokens in one run (`RESUME_TOKEN_LIMIT` in `codex_run.py`): start a fresh run whose brief says to read `HANDOFF.md`. A new round of work (new spec, changed decision) starts a fresh run.
 Each run appends one row to `agent-workspace/codex-log.tsv` and prints its id.
 
 ## 4. Check the result

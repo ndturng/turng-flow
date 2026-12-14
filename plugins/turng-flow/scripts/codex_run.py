@@ -2,7 +2,8 @@
 
   codex_run.py check                                     Codex installed, logged in, answering; disk not full
   codex_run.py run --kind read|write --brief FILE [--resume ID] [--task TASK-xxx]
-                   [--model MODEL] [--effort EFFORT]     model and reasoning effort the owner approved
+                   [--model MODEL] [--effort EFFORT] [--runner SCRIPT] [--worktree PATH]
+                                                        model and reasoning effort the owner approved
   codex_run.py skip --reason TEXT [--task TASK-xxx]      Claude did the work instead of Codex
   codex_run.py note ID --caught TEXT --lesson TEXT       what Claude found when checking the run
   codex_run.py lessons                                   lessons for the next brief, newest first
@@ -28,10 +29,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mode import current_mode, git_status, project_root  # noqa: E402
 
 COLUMNS = ["id", "date", "task", "kind", "resumed", "seconds", "codex_tokens", "exit",
-           "files_changed", "caught", "lesson", "fallback_reason", "session", "model", "effort"]
+           "files_changed", "caught", "lesson", "fallback_reason", "session", "model", "effort",
+           "runner", "worktree"]
 SANDBOX = {"read": "read-only", "write": "workspace-write"}
 PROBE = "Reply with the single word: ok"
 MIN_FREE_BYTES = 1 * 1024**3
+RESUME_TOKEN_LIMIT = 250_000
 
 
 def log_path(root: Path) -> Path:
@@ -42,8 +45,13 @@ def read_rows(root: Path) -> list[dict]:
     path = log_path(root)
     if not path.exists():
         return []
-    lines = path.read_text(encoding="utf-8").splitlines()[1:]
-    return [dict(zip(COLUMNS, line.split("\t"))) for line in lines if line.strip()]
+    content = path.read_text(encoding="utf-8").splitlines()
+    if not content:
+        return []
+    header, *lines = content
+    names = header.split("\t")
+    return [{c: "" for c in COLUMNS} | dict(zip(names, line.split("\t")))
+            for line in lines if line.strip()]
 
 
 def write_rows(root: Path, rows: list[dict]) -> None:
@@ -117,8 +125,16 @@ def session_id(output: str) -> str:
 
 
 def codex_command(sandbox: str, out_file: Path, brief: str, session: str = "",
-                  model: str | None = None, effort: str | None = None) -> list[str]:
+                  model: str | None = None, effort: str | None = None,
+                  runner: Path | None = None, worktree: Path | None = None) -> list[str]:
     choice = (["-m", model] if model else []) + (["-c", f'model_reasoning_effort="{effort}"'] if effort else [])
+    if runner:
+        prefix = [str(runner), str(worktree), "exec"]
+        if session:
+            return [*prefix, "resume", session, "--dangerously-bypass-approvals-and-sandbox", *choice,
+                    "-o", str(out_file), brief]
+        return [*prefix, "--dangerously-bypass-approvals-and-sandbox", *choice,
+                "-o", str(out_file), brief]
     if session:
         return ["codex", "exec", "resume", session, "-c", f'sandbox_mode="{sandbox}"', *choice,
                 "-o", str(out_file), brief]
@@ -126,33 +142,48 @@ def codex_command(sandbox: str, out_file: Path, brief: str, session: str = "",
 
 
 def run(args, root: Path) -> int:
+    if args.runner and args.kind == "read":
+        print("REFUSED: --runner is only for --kind write.")
+        return 2
     mode = current_mode(root / ".turng-flow")
     if args.kind == "write" and mode != "work":
         print(f"REFUSED: a write run needs turng-flow work mode; the mode is {mode}.")
         return 2
     session = ""
     if args.resume:
-        session = next((r.get("session", "") for r in read_rows(root) if r["id"] == args.resume), "")
+        rows = read_rows(root)
+        session = next((r.get("session", "") for r in rows if r["id"] == args.resume), "")
         if not session:
             print(f"REFUSED: run {args.resume} has no Codex session id in the log; start a fresh run instead.")
+            return 2
+        latest = next((r for r in reversed(rows) if r.get("session") == session), None)
+        if latest and latest["codex_tokens"].isdigit() and int(latest["codex_tokens"]) > RESUME_TOKEN_LIMIT:
+            print(f"REFUSED: session {session} used {latest['codex_tokens']} tokens in its last run, above "
+                  f"RESUME_TOKEN_LIMIT ({RESUME_TOKEN_LIMIT}); start a fresh run whose brief says to read HANDOFF.md.")
             return 2
     brief = Path(args.brief).read_text(encoding="utf-8")
     runs = root / "agent-workspace" / "codex-runs"
     runs.mkdir(parents=True, exist_ok=True)
-    out_file = runs / "pending.md"
+    worktree = (root / args.worktree if args.worktree else root).resolve()
+    out_file = worktree / "agent-workspace" / "codex-runs" / "pending.md"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    runner = Path(args.runner) if args.runner else None
+    if runner and not runner.is_absolute():
+        runner = root / runner
     sandbox = SANDBOX[args.kind]
-    cmd = codex_command(sandbox, out_file, brief, session, args.model, args.effort)
-    before = snapshot(root)
+    cmd = codex_command(sandbox, out_file, brief, session, args.model, args.effort, runner, worktree)
+    before = snapshot(worktree)
     start = time.monotonic()
-    result = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    result = subprocess.run(cmd, cwd=worktree, capture_output=True, text=True)
     seconds = round(time.monotonic() - start)
-    files = [f for f in changed_files(before, snapshot(root)) if not f.startswith("agent-workspace/codex-")]
+    files = [f for f in changed_files(before, snapshot(worktree)) if not f.startswith("agent-workspace/codex-")]
     output = result.stdout + result.stderr
     row_id = append(root, task=args.task or "-", kind=args.kind, resumed="yes" if args.resume else "no",
                     seconds=seconds, codex_tokens=tokens_used(output),
                     exit=result.returncode, files_changed=" ".join(files) or "none",
                     session=session or session_id(output),
-                    model=args.model or "default", effort=args.effort or "default")
+                    model=args.model or "default", effort=args.effort or "default",
+                    runner=str(runner) if runner else "", worktree=str(worktree))
     final = out_file.read_text(encoding="utf-8") if out_file.exists() else (result.stdout or result.stderr)[-4000:]
     out_file.unlink(missing_ok=True)
     (runs / f"{row_id}.md").write_text(final, encoding="utf-8")
@@ -215,6 +246,8 @@ def main() -> int:
     p_run.add_argument("--task")
     p_run.add_argument("--model", help="Codex model the owner approved, passed as -m")
     p_run.add_argument("--effort", help="reasoning effort the owner approved, passed as -c model_reasoning_effort=")
+    p_run.add_argument("--runner", help="project script that runs Codex in a container (write runs only)")
+    p_run.add_argument("--worktree", help="working folder for Codex and git status (default: project root)")
     p_skip = sub.add_parser("skip")
     p_skip.add_argument("--reason", required=True)
     p_skip.add_argument("--task")
