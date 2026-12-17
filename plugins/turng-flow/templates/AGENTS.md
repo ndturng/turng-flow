@@ -22,6 +22,7 @@ Task status (done, in progress, not started, priority) is in `agent-workspace/BA
 - Only one place stores <a kind of data>, and only one place calls <the call that creates it>; later tasks do not add another path.
 - Do not implement features outside the current priorities while the first usable version (MVP) is unfinished.
 - <if the product's output quality is judged, for example by a model> Build the quality-evaluation system before handling edge cases.
+- <if tasks leave files behind, such as verification screenshots and logs> Cleanup command for closing a task (the last step of "End of a task"): `<command>`. It deletes <what it deletes>.
 
 ## When to stop and ask the owner
 
