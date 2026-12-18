@@ -47,11 +47,27 @@ TASK_RECORDS = ["agent-workspace/tasks/*"]
 REPORTS = [".turng-flow/reports/*"]
 OWNER_STATE = [".turng-flow/*", ".turng-flow"]
 
-REDIRECT = re.compile(r"\d*>>?\s*(\S+)")
+# A redirect target; >&2 and >&- name a file descriptor, >&file names a file.
+REDIRECT = re.compile(r"\d*>>?(&?)\s*(\"[^\"]*\"|'[^']*'|[^\s;&|)'\"]+)")
+# A write command counts only as a whole word or a path's last part (/bin/rm), so file names such as
+# changes.patch or my-cp.sh do not match.
+WORD_START = r"(?:^|(?<=[\s;&|(`\"'/]))"
+WORD_END = r"(?=[\s;&|)`\"']|$)"
 SHELL_WRITES = re.compile(
-    r"\btee\b|\bsed\s+(-\w*\s+)*-i|\brm\b|\bmv\b|\bcp\b|\btouch\b|\bmkdir\b|\bpatch\b"
-    r"|\bgit\s+(?:-[cC]\s+\S+\s+|--\S+\s+)*(add|commit|push|checkout|switch|reset|restore|stash|merge|rebase|apply|am|cherry-pick|rm|mv)\b"
+    WORD_START + r"(?:tee|rm|mv|cp|touch|mkdir|patch)" + WORD_END
+    + r"|" + WORD_START + r"sed\b[^;&|\n]*\s(?:-[A-Za-z]*i|--in-place)"
+    + r"|" + WORD_START + r"git\s+(?:-[cC]\s+\S+\s+|--\S+\s+)*(?:add|commit|push|checkout|switch|reset|restore"
+    r"|stash|merge|rebase|apply|am|cherry-pick|rm|mv)" + WORD_END
+    + r"|" + WORD_START + r"git\s+(?:-[cC]\s+\S+\s+|--\S+\s+)*(?:log|show|diff)\b[^;&|\n]*\s--output\b"
 )
+# Pieces of a command: a quoted string or an escaped character stays whole; group 1 is a separator.
+SEGMENT_PART = re.compile(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|(;|&&|\|\||\||\n)|.", re.S)
+# In a grep or rg command, quoted text is a search pattern. rg --pre runs a program, so it keeps the full check.
+SEARCH_TOOL = re.compile(r"^\s*(?:grep|egrep|fgrep|rg)(?=\s|$)")
+QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\$`])*\"")
+# The body of a heredoc that cat reads, with a quoted delimiter (<<'EOF'), is plain text: the shell runs nothing in
+# it. The file cat writes to stays on the first line and is still checked. Without quotes, $(...) in the body runs.
+CAT_HEREDOC = re.compile(r"(^|[\s;&|(])(cat\b[^\n]*<<-?\s*(['\"])(\w+)\3[^\n]*\n).*?\n\s*\4[ \t]*(?=\n|$)", re.S)
 
 
 def relative(path: str) -> str:
@@ -208,11 +224,37 @@ def allowed(rel: str, mode: str) -> bool:
     return k == "code"
 
 
-def writes_files(command: str) -> bool:
-    for target in REDIRECT.findall(command):
-        if not target.startswith("&") and target != "/dev/null":
-            return True
-    return bool(SHELL_WRITES.search(command))
+def strip_cat_heredocs(command: str) -> str:
+    return CAT_HEREDOC.sub(lambda m: m.group(1) + m.group(2) + m.group(4), command)
+
+
+def segments(command: str) -> list[str]:
+    """The command split at ; && || | and newlines that are outside quotes."""
+    parts, current = [], []
+    for m in SEGMENT_PART.finditer(command):
+        if m.group(1):
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(m.group(0))
+    return [*parts, "".join(current)]
+
+
+def write_sign(command: str) -> str | None:
+    """The first text in a shell command that looks like writing a file, or None.
+    A reminder against mistakes, not a security check: it cannot see every way of writing."""
+    for segment in segments(strip_cat_heredocs(command)):
+        if SEARCH_TOOL.match(segment) and "--pre" not in segment:
+            segment = QUOTED.sub('""', segment)
+        for to_descriptor, target in REDIRECT.findall(segment):
+            target = target.strip("'\"")
+            if (to_descriptor and (target.isdigit() or target == "-")) or target == "/dev/null":
+                continue
+            return f"a redirect to {target}"
+        found = SHELL_WRITES.search(segment)
+        if found:
+            return f"`{found.group(0)}`"
+    return None
 
 
 def deny(reason: str) -> None:
@@ -275,13 +317,18 @@ def main() -> None:
         command = tool_input.get("command", "")
         if HISTORY_SCRIPT_ADD.search(command):
             require_skill("turng-flow:project-history", "agent-workspace/HISTORY.tsv", data.get("transcript_path"))
-        if not writes_files(command):
+        sign = write_sign(command)
+        if not sign:
             return
+        # Every check below reads the command without the text bodies of quoted cat heredocs.
+        command = strip_cat_heredocs(command)
         if ".turng-flow" in command:
             deny("turng-flow: .turng-flow/ is controlled by the owner's commands.")
         if mode == "plan":
-            deny("turng-flow plan mode: shell commands that change files or git state are blocked. "
-                 "Use the Edit tool for decision logs; ask the owner to run /turng-flow:work-mode for code.")
+            deny(f"turng-flow plan mode: shell commands that change files or git state are blocked (seen: {sign}). "
+                 "If the command only reads, rewrite it so that this text is not a command word or a redirect. "
+                 "Write a scratch file with the Write tool. Use the Edit tool for decision logs; ask the owner to run "
+                 "/turng-flow:work-mode for code.")
         if names_plugin_repo(command):
             deny("turng-flow: this command seems to change the turng-flow plugin. The agent does not write to the "
                  "plugin; use the skill turng-flow:update-plugin to hand the owner a change package.")
@@ -289,9 +336,11 @@ def main() -> None:
         names = {Path(p).name.replace("*", "") for p in protected}
         # Inside the plugin repository, templates/AGENTS.md and templates/CLAUDE.md are code, as for the Edit tool.
         checked = re.sub(r"(?<!\S)(?:(?!\.\.)\S)*plugins/turng-flow/templates/(?:(?!\.\.)\S)*(?!\S)", "", command)
-        if any(n and n in checked for n in names) or "design-notes" in checked:
-            deny("turng-flow work mode: this command seems to change a decision log, rule file, or design "
-                 "note. Those cannot change in work mode; ask the owner to run /turng-flow:plan-mode.")
+        named = next((n for n in [*names, "design-notes"] if n and n in checked), None)
+        if named:
+            deny(f"turng-flow work mode: this command seems to change a decision log, rule file, or design "
+                 f"note (seen: {named}, {sign}). Those cannot change in work mode; ask the owner to run "
+                 "/turng-flow:plan-mode.")
 
 
 if __name__ == "__main__":
