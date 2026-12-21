@@ -13,6 +13,8 @@ code: everything else. Runs the "check" command of agent-workspace/turng-flow.js
       and the guard hook then requires turng-flow:verify-audit since the owner's last message.
 Every form refuses the default branch; --branch creates a new branch from it. Only the named files are
 committed, then the branch is pushed. The owner merges pull requests.
+A task's decisions.tsv is committed even when git ignores it (the pstack logger adds it to info/exclude),
+because git status never lists an ignored file.
 """
 from __future__ import annotations
 
@@ -30,6 +32,8 @@ CONFIG = "agent-workspace/turng-flow.json"
 DOC_KINDS = {"decision-log", "rules-or-design", "task-record"}
 VERIFY = ".claude/skills/verify/"
 SCRIPTS = Path(__file__).resolve().parent
+TASKS = "agent-workspace/tasks/"
+IGNORED_RECORD = "decisions.tsv"
 
 
 def fail(message: str) -> None:
@@ -83,6 +87,14 @@ def changed_files(root: Path, paths: list[str]) -> dict[str, str]:
     if out.returncode != 0:
         fail(f"git status failed:\n{out.stderr}")
     files = {entry[3:]: entry[:2] for entry in sorted(out.stdout.split("\0")) if len(entry) > 3}
+    # git status never lists a file that info/exclude hides, so a task's decisions.tsv would stay out of the commit.
+    hidden = subprocess.run(["git", "--literal-pathspecs", "ls-files", "-z", "--others", "--ignored",
+                             "--exclude-standard", "--", *specs], cwd=root, capture_output=True, text=True)
+    if hidden.returncode != 0:
+        fail(f"git ls-files failed:\n{hidden.stderr}")
+    for rel in hidden.stdout.split("\0"):
+        if rel.startswith(TASKS) and rel.rsplit("/", 1)[-1] == IGNORED_RECORD:
+            files[rel] = "??"
     if not files:
         fail(f"nothing to commit under {' '.join(specs)}.")
     nested = [f for f in files if f.endswith("/")]
@@ -163,7 +175,7 @@ def main() -> None:
     # git commit -- <files> commits it all the same.
     to_add = [f for f, status in files.items() if status[0] != "D"]
     if to_add:
-        git(root, "add", "--", *to_add)
+        git(root, "add", "-f", "--", *to_add)
     git(root, "commit", "-m", args["message"], "--", *files)
     print(git(root, "log", "-1", "--oneline"))
     push(root, branch)
