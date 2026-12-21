@@ -15,7 +15,7 @@ The files in `.claude/skills/verify/` are the result of carrying out a task, so 
 2. Do not edit the files while the reviewer runs.
 3. Save the reviewer's table verbatim in `.turng-flow/reports/verify-audit-<TASK>.md`; give the owner the list of failing items and that path. A view of the writing agent goes in a separate section at the end.
 4. An item that could not be checked is labelled `CANNOT CHECK` with the reason. It never counts as passed.
-5. Run before giving the owner the `git add` and `git commit` commands.
+5. Run before committing.
 
 ## Steps
 
@@ -27,7 +27,7 @@ The files in `.claude/skills/verify/` are the result of carrying out a task, so 
 
 **Step 4: recheck.** Send the same reviewer only the changed lines, and ask for the labels of those lines and the complete list of failing items still open. Call a new reviewer and check everything again when the previous one can no longer be reached or when the owner said something new about an item.
 
-**Step 5: report to the owner**, in this order: (a) the list of failing items and the path of the saved table, (b) the first item the owner must decide. If an item is failing, do not give the commit commands until it is handled.
+**Step 5: report to the owner**, in this order: (a) the list of failing items and the path of the saved table, (b) the first item the owner must decide. If an item is failing, do not commit until it is handled. When none is failing, commit with `commit.py code --verify-audited`.
 
 ## Limits (tell the owner when relevant)
 

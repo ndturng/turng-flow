@@ -43,7 +43,7 @@ Item ids `B-xxx` increase and are never reused.
 6. **HISTORY first, backlog second.** Before adding an item there must be a `debt-recorded`, `open-question`, or `owner-decision` row; "Sources" points to it.
 7. **Remove a finished item completely**: no strike-through, no "done" mark. Before removing it there must be a HISTORY row `debt-closed`, `task-closed`, or `dropped` whose `refs` names the item. Remove it only when nothing in it still applies: an item with an unresolved "Open issues" entry stays, and is edited to keep only what still applies.
 8. **Do not record test results, how the work was done, or the item's change history.** Those belong in the task folder.
-9. **Edit the backlog in plan mode.** In work mode it is read only; if an item needs to change, ask the owner to run `/turng-flow:plan-mode`.
+9. **Edit the backlog in plan mode.** In work mode it is read only; if an item needs to change, return to plan mode (`switch.py plan`).
 
 ## Steps
 
@@ -57,7 +57,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/check_backlog.py"
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/history.py" check
 ```
 
-5. Before handing the owner the `git add` and `git commit` commands, run the skill `turng-flow:docs-audit`.
+5. Before `commit.py docs`, run the skill `turng-flow:docs-audit`.
 
 ## What the script can and cannot check
 

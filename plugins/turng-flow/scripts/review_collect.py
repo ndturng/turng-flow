@@ -65,7 +65,10 @@ def mode_periods(d: Path, since, until) -> str:
             break
         lines.append(f"- {row['time']} -> {row['mode']} ({row['set_by']})")
     start = f"- at the start of the period: {previous['mode']}" if previous else "- at the start of the period: plan"
-    return "\n".join([start, *lines])
+    returns = [line for line in lines if " -> plan (agent" in line]
+    blocked = [line for line in returns if "(agent blocked:" in line]
+    count = f"- agent returns to plan mode: {len(returns)}, of which blocked: {len(blocked)}"
+    return "\n".join([start, *lines, count])
 
 
 def approvals(d: Path, since, until) -> str:

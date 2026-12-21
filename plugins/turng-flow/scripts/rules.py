@@ -56,7 +56,7 @@ if __name__ == "__main__":
         split = parts(RULES.read_text(encoding="utf-8"))
         n = int(sys.argv[2])
         if n <= len(split):
-            print(split[n - 1], end="")
+            print(split[n - 1].replace("${CLAUDE_PLUGIN_ROOT}", str(PLUGIN_ROOT)), end="")
     elif sys.argv[1:] == ["check"]:
         found = problems()
         print("\n".join(found) or "ok")

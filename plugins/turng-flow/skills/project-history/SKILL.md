@@ -41,7 +41,7 @@ Events that take effect outside the current task. A decision that only matters i
 4. **Do not record the agent's opinions.** An agent proposal belongs in the "Agent proposal" field of a backlog item, not in the log.
 5. **One sentence, at most 300 characters.** Details stay in the source.
 6. **Record when it happens**, not in a batch at the end of the session.
-7. **Record in plan mode.** In work mode the log is read only; if a decision needs recording, ask the owner to run `/turng-flow:plan-mode`.
+7. **Record in plan mode.** In work mode the log is read only; if a decision needs recording, return to plan mode (`switch.py plan`).
 
 ## Commands
 
