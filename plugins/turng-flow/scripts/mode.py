@@ -5,8 +5,8 @@
 
 Every switch is appended to .turng-flow/mode-log.tsv for /turng-flow:review-task.
 
-Only the owner's commands and the plugin's hooks call this script. The guard hook blocks the agent
-from writing into .turng-flow/.
+Only the owner's commands, the plugin's hooks, and switch.py (the agent's switch, with its checks) call
+this script. The guard hook blocks the agent from writing into .turng-flow/ and from calling mode.py.
 """
 from __future__ import annotations
 

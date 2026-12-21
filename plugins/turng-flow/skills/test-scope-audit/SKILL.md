@@ -36,7 +36,7 @@ When the agent that writes the code is briefed, give it the changed-file rule ab
 1. Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/test_map.py" check --base <default branch>`. It prints the changed files, which are in the map, core, or not tracked, the test files to run, and the verdict `FULL` or `SET` with reasons.
 2. Read the diff yourself. For each new behaviour, error branch or data rule, find a test that would fail if it were wrong. When there is none, the result is `ADD TESTS`; when the test exists outside the set, the result is `RUN MORE`.
 3. Compare the report with the diff and the output of `check`. Anything in the diff that the report does not mention is a failing item.
-4. Result for the owner: `FULL`, `SET OK`, `ADD TESTS` or `RUN MORE`, the failing items, and the path of the saved report. Do not hand the owner commit commands while an item is failing.
+4. Result for the owner: `FULL`, `SET OK`, `ADD TESTS` or `RUN MORE`, the failing items, and the path of the saved report. Do not commit while an item is failing.
 
 ## Limits (tell the owner when relevant)
 

@@ -30,6 +30,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -41,7 +42,7 @@ from questions import open_questions  # noqa: E402
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 DECISION_LOGS = ["agent-workspace/BACKLOG.md", "agent-workspace/HISTORY.tsv", "agent-workspace/tasks/*/TASK_SPEC.md"]
 RULES_AND_DESIGN = ["AGENTS.md", "CLAUDE.md", ".claude/skills/*", ".claude/settings*.json", ".claude/hooks/*",
-                    "agent-workspace/design-notes/*"]
+                    "agent-workspace/design-notes/*", "agent-workspace/turng-flow.json"]
 VERIFY_OUTPUT = [".claude/skills/verify/*"]
 TASK_RECORDS = ["agent-workspace/tasks/*"]
 REPORTS = [".turng-flow/reports/*"]
@@ -60,8 +61,18 @@ SHELL_WRITES = re.compile(
     r"|stash|merge|rebase|apply|am|cherry-pick|rm|mv)" + WORD_END
     + r"|" + WORD_START + r"git\s+(?:-[cC]\s+\S+\s+|--\S+\s+)*(?:log|show|diff)\b[^;&|\n]*\s--output\b"
 )
-# Pieces of a command: a quoted string or an escaped character stays whole; group 1 is a separator.
-SEGMENT_PART = re.compile(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|(;|&&|\|\||\||\n)|.", re.S)
+# Committing and pushing go through commit.py (rule 8); typed directly, they are blocked in both modes.
+DIRECT_COMMIT = re.compile(WORD_START + r"git\s+(?:-[cC]\s+\S+\s+|--\S+\s+)*(?:commit|push)" + WORD_END
+                           + r"|" + WORD_START + r"gh\s+pr\s+merge" + WORD_END)
+# A call of the plugin's own commit.py or switch.py: group 1 is the script path, group 2 the rest of the call.
+FLOW_SCRIPT = re.compile(r"^\s*(?:\w+=\S*\s+)*python3?(?:\s+-[A-Za-z]+)*\s+(\"[^\"]+\"|'[^']+'|\S+)\s*(.*)$", re.S)
+# Any run of a script named commit.py or switch.py; a run that flow_script_call does not accept is denied.
+FLOW_RUN = re.compile(r"python3?\b[^;&|\n]*\b(?:commit|switch)\.py\b")
+SCRIPTS_DIR = Path(__file__).resolve().parent
+MODE_SCRIPT = re.compile(r"\bmode\.py[\"']?\s+(?:set|reset)\b")
+# Pieces of a command: a quoted string or an escaped character stays whole; group 1 is a separator. A lone & runs
+# the command before it in the background, so it separates too; the & of 2>&1 and &> does not.
+SEGMENT_PART = re.compile(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|(;|&&|\|\||\||\n|(?<![<>])&(?!>))|.", re.S)
 # In a grep or rg command, quoted text is a search pattern. rg --pre runs a program, so it keeps the full check.
 SEARCH_TOOL = re.compile(r"^\s*(?:grep|egrep|fgrep|rg)(?=\s|$)")
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\$`])*\"")
@@ -80,7 +91,7 @@ def relative(path: str) -> str:
         except ValueError:
             return p.as_posix()
         folder = resolved.parent
-        while folder != root:
+        while folder != root and folder.is_relative_to(root):
             if (folder / ".git").is_file():
                 common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                         cwd=folder, capture_output=True, text=True)
@@ -224,6 +235,15 @@ def allowed(rel: str, mode: str) -> bool:
     return k == "code"
 
 
+def first_shell_word(text: str) -> str:
+    """The first argument as the shell passes it on: "docs", 'docs', d"oc"s and \\docs all give docs."""
+    try:
+        words = shlex.split(text, comments=True)  # bash drops "# don't" too; its apostrophe is not a quote
+    except ValueError:  # an unclosed quote: bash refuses the command too
+        return ""
+    return words[0] if words else ""
+
+
 def strip_cat_heredocs(command: str) -> str:
     return CAT_HEREDOC.sub(lambda m: m.group(1) + m.group(2) + m.group(4), command)
 
@@ -254,6 +274,36 @@ def write_sign(command: str) -> str | None:
         found = SHELL_WRITES.search(segment)
         if found:
             return f"`{found.group(0)}`"
+    return None
+
+
+def flow_script_call(command: str) -> tuple[str, str] | None:
+    """(script name, arguments) when the command is only `cd` steps and one call of the plugin's commit.py or
+    switch.py with no command substitution or redirect; None otherwise."""
+    call = None
+    for segment in (s for s in segments(command) if s.strip()):
+        if any(sign in segment for sign in ("$(", "`", "<(", ">(")):
+            return None
+        if re.match(r"^\s*cd(?:\s|$)", segment):
+            continue
+        found = FLOW_SCRIPT.match(segment)
+        if call or not found:
+            return None
+        script = Path(os.path.expanduser(os.path.expandvars(found.group(1).strip("'\""))))
+        rest = found.group(2)
+        to_file = [t for d, t in REDIRECT.findall(QUOTED.sub('""', rest)) if not (d and (t.isdigit() or t == "-")) and t != "/dev/null"]
+        if (not script.is_absolute() or script.name not in ("commit.py", "switch.py")
+                or script.resolve() != SCRIPTS_DIR / script.name or to_file):
+            return None
+        call = (script.name, rest)
+    return call
+
+
+def direct_commit(command: str) -> str | None:
+    for segment in segments(strip_cat_heredocs(command)):
+        found = DIRECT_COMMIT.search(QUOTED.sub('""', segment))
+        if found:
+            return found.group(0)
     return None
 
 
@@ -294,13 +344,13 @@ def main() -> None:
                  "use the skill turng-flow:update-plugin to hand the owner a change package.")
         k = kind(rel)
         if k == "owner-state":
-            deny("turng-flow: .turng-flow/ is controlled by the owner's commands. "
-                 "Ask the owner to run /turng-flow:plan-mode or /turng-flow:work-mode.")
+            deny("turng-flow: .turng-flow/ is written only by the plugin's scripts. "
+                 "Change the mode with switch.py plan|work.")
         if mode == "plan":
             deny(f"turng-flow plan mode: {rel} cannot be changed in plan mode. Propose the approach; "
-                 "when the owner agrees, ask the owner to run /turng-flow:work-mode.")
+                 "when the owner agrees, switch with switch.py work.")
         deny(f"turng-flow work mode: {rel} is a {k.replace('-', ' ')} file and cannot be changed in work mode. "
-             "If it needs to change, stop and ask the owner to run /turng-flow:plan-mode.")
+             "If it needs to change, finish the round and return with switch.py plan.")
 
     if tool == "Agent":
         block_on_open_questions("spawning a subagent")
@@ -317,18 +367,42 @@ def main() -> None:
         command = tool_input.get("command", "")
         if HISTORY_SCRIPT_ADD.search(command):
             require_skill("turng-flow:project-history", "agent-workspace/HISTORY.tsv", data.get("transcript_path"))
+        # Quoted text with a space is a message or a pattern; a quoted word without one may be a script path.
+        unquoted = QUOTED.sub(lambda m: '""' if re.search(r"\s", m.group(0)) else m.group(0),
+                              strip_cat_heredocs(command))
+        if MODE_SCRIPT.search(unquoted):
+            deny("turng-flow: the agent changes the mode only with switch.py plan|work, which checks the conditions.")
+        call = flow_script_call(command)
+        if call:
+            name, rest = call
+            if name == "commit.py" and first_shell_word(rest) == "docs":
+                require_skill("turng-flow:docs-audit", "committing documents", data.get("transcript_path"))
+            if name == "commit.py" and "--verify-audited" in rest:
+                require_skill("turng-flow:verify-audit", "committing .claude/skills/verify/",
+                              data.get("transcript_path"))
+            return
+        if FLOW_RUN.search(unquoted):
+            deny("turng-flow: run commit.py and switch.py alone, by their absolute path, with no pipe, redirect to a "
+                 f"file, or command substitution; `cd <dir> &&` before it is fine. Forms: python3 "
+                 f"\"{SCRIPTS_DIR / 'commit.py'}\" docs|code -m \"<message>\" <paths...> (or push); python3 "
+                 f"\"{SCRIPTS_DIR / 'switch.py'}\" plan|work.")
+        typed = direct_commit(command)
+        if typed:
+            deny(f"turng-flow: `{typed}` typed directly is blocked (rule 8). Commit and push with "
+                 f"python3 \"{SCRIPTS_DIR / 'commit.py'}\" docs|code -m \"<message>\" <paths...>; "
+                 "the owner merges pull requests.")
         sign = write_sign(command)
         if not sign:
             return
         # Every check below reads the command without the text bodies of quoted cat heredocs.
         command = strip_cat_heredocs(command)
         if ".turng-flow" in command:
-            deny("turng-flow: .turng-flow/ is controlled by the owner's commands.")
+            deny("turng-flow: .turng-flow/ is written only by the plugin's scripts.")
         if mode == "plan":
             deny(f"turng-flow plan mode: shell commands that change files or git state are blocked (seen: {sign}). "
                  "If the command only reads, rewrite it so that this text is not a command word or a redirect. "
-                 "Write a scratch file with the Write tool. Use the Edit tool for decision logs; ask the owner to run "
-                 "/turng-flow:work-mode for code.")
+                 "Write a scratch file with the Write tool. Use the Edit tool for decision logs; for code, switch to "
+                 "work mode with switch.py work when its conditions are met.")
         if names_plugin_repo(command):
             deny("turng-flow: this command seems to change the turng-flow plugin. The agent does not write to the "
                  "plugin; use the skill turng-flow:update-plugin to hand the owner a change package.")
@@ -339,8 +413,8 @@ def main() -> None:
         named = next((n for n in [*names, "design-notes"] if n and n in checked), None)
         if named:
             deny(f"turng-flow work mode: this command seems to change a decision log, rule file, or design "
-                 f"note (seen: {named}, {sign}). Those cannot change in work mode; ask the owner to run "
-                 "/turng-flow:plan-mode.")
+                 f"note (seen: {named}, {sign}). Those cannot change in work mode; return to plan mode with "
+                 "switch.py plan.")
 
 
 if __name__ == "__main__":
