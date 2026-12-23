@@ -16,7 +16,7 @@ Purpose: decide whether the documents were put together objectively from existin
 
 ## Rules
 
-1. The agent that wrote the change does not check the CODE and TEST RESULTS kinds (B and C in the reviewer prompt) in place of the reviewer. The first check of a change goes to a new subagent, told nothing about why the change was made: give it only `${CLAUDE_SKILL_DIR}/references/auditor-prompt.md` and the scope of the diff. Later checks of the same change go to that same reviewer (step 4).
+1. The agent that wrote the change does not check the CODE and TEST RESULTS kinds (B and C in the reviewer prompt) in place of the reviewer. The first check of a change goes to a new subagent, told nothing about why the change was made: give it only `${CLAUDE_SKILL_DIR}/references/auditor-prompt.md` and the scope of the diff. Step 4 says who does each recheck.
 2. Do not edit the documents while the reviewer runs. After the check, the agent fixes the items it wrote wrongly, then reruns steps 0, 1, and 4, without asking the owner. Fix by removing the wrong sentence or making it match its source; do not add new content. A HISTORY row that is not yet committed may be corrected in place. Ask the owner only when an item needs the owner's words and the transcripts do not have them. Report to the owner once at the end: what was fixed, and the result of the last check.
 3. Report the script output and the reviewer's table verbatim. Do not summarise away failing items or add defences between them. Any view of the writing agent goes in a separate section at the end.
 4. An item that could not be checked is labelled `CANNOT CHECK` with the reason. It never counts as passed.
@@ -66,8 +66,18 @@ The self-check does not replace step 3.
 
 **Step 3: first check (a new subagent).** First run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/docs_snapshot.py" save`: it copies each file in scope to `.turng-flow/reports/docs-audit/<same relative path>`. Get the model with `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/models.py" doc-audit` and spawn one subagent with that model (for `inherit`, omit the model). Its prompt is `${CLAUDE_SKILL_DIR}/references/auditor-prompt.md` with `BASE`, `HEAD`, `TASK_CLOSE` (`yes` when the check is part of closing a task, otherwise `no`), the `?` lines from step 1, and `OWNER_MESSAGES` (the absolute path `${CLAUDE_PLUGIN_ROOT}/scripts/owner_messages.py`) filled in. `BASE` is the default branch (`git symbolic-ref --short refs/remotes/origin/HEAD` without `origin/`, otherwise `main` or `master`); `HEAD` is `WORKTREE` for files not yet committed, otherwise the branch name.
 
-**Step 4: recheck the changed lines (the same reviewer).** After fixing, list the changed lines with `docs_snapshot.py diff`, then run `docs_snapshot.py save` again. Send the step 3 reviewer `${CLAUDE_SKILL_DIR}/references/recheck-prompt.md` with that list. Do not explain why the lines changed. The reviewer judges only the listed lines; the labels of unchanged lines carry over.
-Call a new reviewer and check everything again (step 3) when any of these holds: new code was committed since the last check; the owner said something new about an item being checked; the previous reviewer can no longer be reached.
+**Step 4: recheck the changed lines.** Fix all failing items first, so that one recheck covers them. List the changed lines with `docs_snapshot.py diff`, then run `docs_snapshot.py save` again. Right before sending the recheck, run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/reviewer_age.py" <agent id of the last reviewer>` and follow its answer. Without an agent id, treat the answer as `NEW`.
+- `RESUME`: send that reviewer the prompt below.
+- `NEW`: spawn a new subagent with the step 3 model and the same prompt. The old reviewer's cache has expired or is about to, so resuming it would load everything it read again at full price.
+
+The prompt is `${CLAUDE_SKILL_DIR}/references/recheck-prompt.md` with these values filled in:
+- `AUDITOR_PROMPT`: the absolute path of `${CLAUDE_SKILL_DIR}/references/auditor-prompt.md`.
+- `BASE`, `HEAD`, `OWNER_MESSAGES`: as in step 3.
+- `CHANGED_LINES`: the output of `docs_snapshot.py diff`, plus each row of `ISSUES.tsv` or `decisions.tsv` changed to fix a failing item.
+- `FAILING_ITEMS`: every item still failing after the last check, copied verbatim from the reviewer's table with its evidence.
+
+Do not explain why the lines changed. The labels of unchanged lines carry over.
+Check everything again (step 3, with a new reviewer) when new code was committed since the last check, or when the owner changed a decision that unchanged lines also rest on. An answer that only settles a failing item needs just the recheck.
 
 **Step 5: report to the owner**, in this order: (a) the script output verbatim, (b) the reviewer's table, (c) the first item the owner must decide; give the next one only after the owner has handled it (working rule 2). If a script exits with a non-zero code or the reviewer has failing items, do not hand over the commit commands until the owner answers.
 
