@@ -118,9 +118,11 @@ def entry_problems(entry: dict, owner: list[dict], history_ids: set[str], old_li
             if find(quote, owner):
                 continue
             dated = re.search(re.escape(quote) + r'"\*.*?\((\d{4}-\d{2}-\d{2})', value)
-            if dated and dated.group(1) < earliest(owner):
+            # Only Claude Code deletes old transcripts, so an older Codex message must not move this date back.
+            oldest = earliest([m for m in owner if m.get("source", "claude") == "claude"])
+            if dated and dated.group(1) < oldest:
                 problems.append(f"{SOURCE_DELETED}line {number}: quote \"{quote[:60]}\" ({dated.group(1)}) is older "
-                                f"than the oldest owner message still readable ({earliest(owner)})")
+                                f"than the oldest owner message still readable ({oldest})")
             else:
                 problems.append(f"line {number}: quote \"{quote[:60]}\" is not in the owner's messages")
         if name == "Sources":
@@ -144,7 +146,7 @@ def main() -> int:
 
     history = read_rows(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else []
     history_ids = {row["id"] for row in history}
-    owner = [{**m, "norm": norm(m["text"])} for m in owner_messages(REPO)]
+    owner = [{**m, "norm": norm(m["text"])} for m in owner_messages(REPO, include_codex=True)]
     old_lines = old_backlog_lines()
     now = entries((REPO / REL).read_text(encoding="utf-8"))
 
