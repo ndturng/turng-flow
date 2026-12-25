@@ -6,7 +6,8 @@
 work, on a task branch (task-<id>-...): no question todo or asked in QUESTIONS.tsv, no ISSUES.tsv row open,
 TASK_SPEC.md exists with a "Mock approved" item or the line "UI: no change". Everywhere: no decision log,
 rule file, or task record has uncommitted changes. The approved scope is the committed TASK_SPEC.md.
-plan: no uncommitted code; on a task branch, HANDOFF.md changed after the switch to work mode. --blocked
+A row with status to-fix does not block.
+plan: no uncommitted code, unless a row of ISSUES.tsv waits for the owner; on a task branch, HANDOFF.md changed after the switch to work mode. --blocked
 skips these checks; the reason goes into mode-log.tsv, and /turng-flow:review-task counts such returns.
 The owner's /turng-flow:plan-mode and /turng-flow:work-mode skip every check.
 """
@@ -21,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from guard import kind  # noqa: E402
+from issues import read_rows, waiting_for_owner  # noqa: E402
 from mode import current_mode, git_status, project_root, set_mode, state_dir  # noqa: E402
 from plan_check import entry_path  # noqa: E402
 from questions import open_questions, task_folder  # noqa: E402
@@ -33,20 +35,6 @@ def uncommitted(root: Path, kinds: set[str]) -> list[str]:
     return [p for p in paths if kind(p) in kinds]
 
 
-def open_issues(folder: Path) -> list[str]:
-    path = folder / "ISSUES.tsv"
-    if not path.exists():
-        return []
-    lines = path.read_text(encoding="utf-8").splitlines()
-    if not lines:
-        return []
-    header = lines[0].split("\t")
-    if "status" not in header:
-        return [f"{path.name} has no status column"]
-    rows = [dict(zip(header, line.split("\t"))) for line in lines[1:] if line.strip()]
-    return [r.get("id", "?") for r in rows if r.get("status") == "open"]
-
-
 def work_problems(root: Path) -> list[str]:
     found = [f"uncommitted: {p} (commit it with commit.py docs)" for p in uncommitted(root, DOC_KINDS)]
     folder = task_folder(root)
@@ -54,7 +42,7 @@ def work_problems(root: Path) -> list[str]:
         ids = open_questions(root)
         if ids:
             found.append(f"questions not settled in QUESTIONS.tsv: {', '.join(ids)}")
-        ids = open_issues(folder)
+        ids = [r["id"] for r in read_rows(folder / "ISSUES.tsv") if r["status"] == "open"]
         if ids:
             found.append(f"ISSUES.tsv rows still open: {', '.join(ids)}")
         spec = folder / "TASK_SPEC.md"
@@ -68,8 +56,10 @@ def work_problems(root: Path) -> list[str]:
 
 
 def plan_problems(root: Path, d: Path) -> list[str]:
-    found = [f"uncommitted code: {p} (commit it with commit.py code)" for p in uncommitted(root, {"code"})]
     folder = task_folder(root)
+    found = []
+    if not (folder and waiting_for_owner(read_rows(folder / "ISSUES.tsv"))):
+        found = [f"uncommitted code: {p} (commit it with commit.py code)" for p in uncommitted(root, {"code"})]
     if folder:
         handoff = folder / "HANDOFF.md"
         try:
