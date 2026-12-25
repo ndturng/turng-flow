@@ -11,6 +11,7 @@
 
 Log: <project>/agent-workspace/codex-log.tsv. Codex's last message of each run:
 <project>/agent-workspace/codex-runs/<id>.md.
+On a task branch a write run needs a reviewed brief, and the ISSUES section of every report goes to ISSUES.tsv.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import issues  # noqa: E402
 from mode import current_mode, git_status, project_root  # noqa: E402
 
 COLUMNS = ["id", "date", "task", "kind", "resumed", "seconds", "codex_tokens", "exit",
@@ -162,9 +164,15 @@ def run(args, root: Path) -> int:
                   f"RESUME_TOKEN_LIMIT ({RESUME_TOKEN_LIMIT}); start a fresh run whose brief says to read HANDOFF.md.")
             return 2
     brief = Path(args.brief).read_text(encoding="utf-8")
+    worktree = (root / args.worktree if args.worktree else root).resolve()
+    task_root = next((r for r in (root, worktree) if issues.task_folder(r)), None)
+    if args.kind == "write" and task_root and not issues.brief_reviewed(Path(args.brief)):
+        if not (session and re.search(r"\bI-\d+\b", brief)):
+            print("REFUSED: this brief has not been reviewed, or changed after its review; run turng-flow:round-review, "
+                  "part A. A fix brief sent with --resume needs no review when it names the ISSUES.tsv rows it fixes.")
+            return 2
     runs = root / "agent-workspace" / "codex-runs"
     runs.mkdir(parents=True, exist_ok=True)
-    worktree = (root / args.worktree if args.worktree else root).resolve()
     out_file = worktree / "agent-workspace" / "codex-runs" / "pending.md"
     out_file.parent.mkdir(parents=True, exist_ok=True)
     runner = Path(args.runner) if args.runner else None
@@ -189,6 +197,14 @@ def run(args, root: Path) -> int:
     (runs / f"{row_id}.md").write_text(final, encoding="utf-8")
     print(f"codex run {row_id}: exit {result.returncode}, {seconds}s, files changed: {' '.join(files) or 'none'}")
     print(final)
+    if task_root and result.returncode == 0:
+        items = issues.report_items(final)
+        if items is None:
+            print(f"FAILED: run {row_id} has no ISSUES section in its report, so the run does not count as done. Ask for "
+                  "it with --resume, naming the rows or the report.")
+            return 1
+        written = issues.record_items(task_root, items, f"codex-{row_id}")
+        print(f"ISSUES.tsv: {' '.join(written) or 'none'}" + (" (give each a size)" if written else ""))
     return result.returncode
 
 

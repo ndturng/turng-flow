@@ -14,7 +14,7 @@ project's checks. Every hand-off is logged, and the log's lessons shape the next
 |---|---|
 | Writing code for an approved spec or approved approach | Plan mode, questions to the owner, decision logs, `docs-audit`, `verify-audit` |
 | Reading long logs or many files and returning a short ranked conclusion | Running tests and the project's `verify` skill when Codex cannot reach them |
-| Small fixes right after its own round | Reading every diff Codex made, and deciding whether it is right |
+| Small fixes right after its own round | Having the brief and the result reviewed with `turng-flow:round-review` |
 
 ## 1. Check before each hand-off
 
@@ -33,7 +33,7 @@ A brief always states:
 - where Codex runs: on this machine without a runner, then what it cannot do here (for example reach docker) and that Claude will run those steps; through a runner (section 3), then the checks Codex runs itself before it reports the round done;
 - for a task: read `HANDOFF.md` first, and update it before reporting the round done;
 - do not commit, do not switch branches;
-- what to report back: files changed, and risks it sees.
+- what to report back: files changed, then a last section headed `ISSUES` with one line per problem, risk, assumption, or gap, or the single line `none`. `codex_run.py` writes these lines to `ISSUES.tsv`; without the section the run counts as failed.
 
 Every brief for code also carries this checklist:
 - In the task folder, Codex changes only `HANDOFF.md`, and it never edits another task's folder.
@@ -62,7 +62,7 @@ Each run appends one row to `agent-workspace/codex-log.tsv` and prints its id.
 
 Codex is not trusted on its own word. After each write run:
 - `git status` and the full diff: only files in scope changed, nothing committed;
-- read the diff against the brief and the project rules;
+- run `turng-flow:round-review`, part B;
 - run every test and check the task needs (tests, drive scripts,
   screenshots against the mock) before sending anything back.
 Then send all defects in one fix brief with `--resume <id>`. For each defect

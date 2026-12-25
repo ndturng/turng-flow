@@ -23,6 +23,9 @@ does not go through this hook. While the current task's QUESTIONS.tsv has a ques
 check in work mode: a command that reaches the plugin repository only through a relative path or a quoted
 "$HOME" passes; a command that only names the plugin repository (a read with a redirect to /tmp, a commit
 message) is denied.
+
+ISSUES.tsv changes only through issues.py; the hook passes it the id of the calling subagent. On a task branch a
+subagent changes code only when its prompt names a reviewed brief (require_brief).
 """
 from __future__ import annotations
 
@@ -37,7 +40,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from mode import current_mode, project_root, state_dir  # noqa: E402
-from questions import open_questions  # noqa: E402
+import issues  # noqa: E402
+from issues import AGENT_ENV  # noqa: E402
+from questions import open_questions, task_folder  # noqa: E402
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 DECISION_LOGS = ["agent-workspace/BACKLOG.md", "agent-workspace/HISTORY.tsv", "agent-workspace/tasks/*/TASK_SPEC.md"]
@@ -66,9 +71,15 @@ DIRECT_COMMIT = re.compile(WORD_START + r"git\s+(?:-[cC]\s+\S+\s+|--\S+\s+)*(?:c
                            + r"|" + WORD_START + r"gh\s+pr\s+merge" + WORD_END)
 # A call of the plugin's own commit.py or switch.py: group 1 is the script path, group 2 the rest of the call.
 FLOW_SCRIPT = re.compile(r"^\s*(?:\w+=\S*\s+)*python3?(?:\s+-[A-Za-z]+)*\s+(\"[^\"]+\"|'[^']+'|\S+)\s*(.*)$", re.S)
-# Any run of a script named commit.py or switch.py; a run that flow_script_call does not accept is denied.
-FLOW_RUN = re.compile(r"python3?\b[^;&|\n]*\b(?:commit|switch)\.py\b")
+# Any run of a script named as in FLOW_SCRIPTS; a run that flow_script_call does not accept is denied.
+FLOW_SCRIPTS = ("commit.py", "switch.py", "issues.py")
+FLOW_RUN = re.compile(r"python3?\b[^;&|\n]*\b(?:commit|switch|issues)\.py\b")
 SCRIPTS_DIR = Path(__file__).resolve().parent
+ISSUE_LOG = "agent-workspace/tasks/*/ISSUES.tsv"
+ISSUE_LOG_DENIED = (f"turng-flow: ISSUES.tsv changes only through python3 \"{SCRIPTS_DIR / 'issues.py'}\" "
+                    "(add, size, to-fix, fixed, answered, deferred, confirm, evidence).")
+CODE_EDIT = re.compile(WORD_START + r"(?:sed\b[^;&|\n]*\s(?:-[A-Za-z]*i|--in-place)|patch" + WORD_END
+                       + r"|git\s+(?:-[cC]\s+\S+\s+|--\S+\s+)*apply" + WORD_END + r")")
 MODE_SCRIPT = re.compile(r"\bmode\.py[\"']?\s+(?:set|reset)\b")
 # Pieces of a command: a quoted string or an escaped character stays whole; group 1 is a separator. A lone & runs
 # the command before it in the background, so it separates too; the & of 2>&1 and &> does not.
@@ -292,7 +303,7 @@ def flow_script_call(command: str) -> tuple[str, str] | None:
         script = Path(os.path.expanduser(os.path.expandvars(found.group(1).strip("'\""))))
         rest = found.group(2)
         to_file = [t for d, t in REDIRECT.findall(QUOTED.sub('""', rest)) if not (d and (t.isdigit() or t == "-")) and t != "/dev/null"]
-        if (not script.is_absolute() or script.name not in ("commit.py", "switch.py")
+        if (not script.is_absolute() or script.name not in FLOW_SCRIPTS
                 or script.resolve() != SCRIPTS_DIR / script.name or to_file):
             return None
         call = (script.name, rest)
@@ -324,6 +335,53 @@ def block_on_open_questions(action: str) -> None:
              "\"<the owner's words>\"` or `questions.py drop <id> --reason \"<reason>\"`.")
 
 
+def pass_agent_id(command: str, tool_input: dict, agent: str) -> None:
+    """Run issues.py with the id of the calling subagent. The command holds only that call and `cd` steps
+    (flow_script_call), so allowing it does not allow anything else."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", agent):
+        return
+    exports = f"export {AGENT_ENV}={agent} CLAUDE_PROJECT_DIR={shlex.quote(str(project_root()))}; "
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "allow",
+        "updatedInput": tool_input | {"command": exports + command},
+    }}))
+
+
+def shell_code_targets(command: str) -> list[str]:
+    """Project paths a shell command writes to, in the forms an agent uses to edit code: a redirect, sed -i, patch,
+    git apply. Other ways of writing are not seen."""
+    found = []
+    for segment in segments(command):
+        found += [relative(t.strip("'\"")) for d, t in REDIRECT.findall(segment)
+                  if not (d and (t.isdigit() or t == "-"))]
+        if CODE_EDIT.search(QUOTED.sub('""', segment)):
+            words = [w.strip("'\"") for w in segment.split()]
+            named = [relative(w) for w in words if (project_root() / w).is_file()]
+            found += named or (["(a patch)"] if "patch" in segment or "apply" in segment else [])
+    return found
+
+
+def require_brief(data: dict, paths: list[str]) -> None:
+    """On a task branch, a subagent changes code only under a brief that turng-flow:round-review has checked."""
+    agent, root = str(data.get("agent_id") or ""), project_root()
+    paths = [p for p in paths if not Path(p).is_absolute() and issues.needs_code_review(p)]
+    if not agent or not paths or task_folder(root) is None:
+        return
+    ignored = subprocess.run(["git", "check-ignore", "--", *paths], cwd=root, capture_output=True, text=True)
+    paths = sorted(set(paths) - set(ignored.stdout.splitlines()))
+    if not paths:
+        return
+    own = Path(data.get("transcript_path") or "").with_suffix("") / "subagents" / f"agent-{agent}.jsonl"
+    brief = issues.agent_brief(own if own.exists() else issues.agent_transcript(root, agent))
+    if brief is None:
+        deny(f"turng-flow: this subagent has no brief, so it cannot change code ({', '.join(paths)}). The prompt of a "
+             "coding agent, and of every subagent it spawns to write code, starts with the line `BRIEF: <path>`.")
+    if not issues.brief_reviewed(root / brief):
+        deny(f"turng-flow: the brief {brief} has not been reviewed, or changed after its review. Stop and report "
+             "this; the main agent runs turng-flow:round-review, part A.")
+
+
 def main() -> None:
     data = json.load(sys.stdin)
     tool = data.get("tool_name", "")
@@ -332,7 +390,10 @@ def main() -> None:
 
     if tool in EDIT_TOOLS:
         rel = relative(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+        if fnmatch.fnmatch(rel, ISSUE_LOG):
+            deny(ISSUE_LOG_DENIED)
         if allowed(rel, mode):
+            require_brief(data, [rel])
             if not Path(rel).is_absolute() and (kind(rel) == "code" or fnmatch.fnmatch(rel, DECISION_LOGS[2])):
                 block_on_open_questions(f"changing {rel}")
             skill = required_skill(rel)
@@ -372,9 +433,14 @@ def main() -> None:
                               strip_cat_heredocs(command))
         if MODE_SCRIPT.search(unquoted):
             deny("turng-flow: the agent changes the mode only with switch.py plan|work, which checks the conditions.")
+        if AGENT_ENV in command:
+            deny(f"turng-flow: {AGENT_ENV} is set only by this hook; run issues.py without it.")
         call = flow_script_call(command)
         if call:
             name, rest = call
+            if name == "issues.py":
+                pass_agent_id(command, tool_input, str(data.get("agent_id") or ""))
+                return
             if name == "commit.py" and first_shell_word(rest) == "docs":
                 require_skill("turng-flow:docs-audit", "committing documents", data.get("transcript_path"))
             if name == "commit.py" and "--verify-audited" in rest:
@@ -382,10 +448,10 @@ def main() -> None:
                               data.get("transcript_path"))
             return
         if FLOW_RUN.search(unquoted):
-            deny("turng-flow: run commit.py and switch.py alone, by their absolute path, with no pipe, redirect to a "
-                 f"file, or command substitution; `cd <dir> &&` before it is fine. Forms: python3 "
+            deny("turng-flow: run commit.py, switch.py and issues.py alone, by their absolute path, with no pipe, "
+                 f"redirect to a file, backtick, or command substitution; `cd <dir> &&` before it is fine. Forms: python3 "
                  f"\"{SCRIPTS_DIR / 'commit.py'}\" docs|code -m \"<message>\" <paths...> (or push); python3 "
-                 f"\"{SCRIPTS_DIR / 'switch.py'}\" plan|work.")
+                 f"\"{SCRIPTS_DIR / 'switch.py'}\" plan|work; python3 \"{SCRIPTS_DIR / 'issues.py'}\" <command> ....")
         typed = direct_commit(command)
         if typed:
             deny(f"turng-flow: `{typed}` typed directly is blocked (rule 8). Commit and push with "
@@ -396,6 +462,9 @@ def main() -> None:
             return
         # Every check below reads the command without the text bodies of quoted cat heredocs.
         command = strip_cat_heredocs(command)
+        if "ISSUES.tsv" in command:
+            deny(ISSUE_LOG_DENIED)
+        require_brief(data, shell_code_targets(command))
         if ".turng-flow" in command:
             deny("turng-flow: .turng-flow/ is written only by the plugin's scripts.")
         if mode == "plan":

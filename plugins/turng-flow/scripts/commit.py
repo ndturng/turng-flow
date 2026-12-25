@@ -11,6 +11,8 @@ docs: rule files, decision logs, design notes, task records. Runs history.py che
 code: everything else. Runs the "check" command of agent-workspace/turng-flow.json (on the whole working
       tree) and commits only when it passes. Files under .claude/skills/verify/ need --verify-audited,
       and the guard hook then requires turng-flow:verify-audit since the owner's last message.
+      On a task branch it also refuses while ISSUES.tsv has a row not closed or a small row not confirmed
+      by the owner, or a code file differs from what turng-flow:round-review checked.
 Every form refuses the default branch; --branch creates a new branch from it. Only the named files are
 committed, then the branch is pushed. The owner merges pull requests.
 A task's decisions.tsv is committed even when git ignores it (the pstack logger adds it to info/exclude),
@@ -26,7 +28,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from gitbase import default_branch  # noqa: E402
 from guard import kind  # noqa: E402
+from issues import commit_problems, unreviewed_code  # noqa: E402
 from mode import project_root  # noqa: E402
+from questions import task_folder  # noqa: E402
 
 CONFIG = "agent-workspace/turng-flow.json"
 DOC_KINDS = {"decision-log", "rules-or-design", "task-record"}
@@ -129,6 +133,18 @@ def run_checks(root: Path, area: str) -> None:
             fail(f"`{command}` failed; nothing was committed. Fix the problems and run commit.py again.")
 
 
+def check_issue_gate(root: Path, files) -> None:
+    """On a task branch: no unsettled or unconfirmed issue, and every code file reviewed as it is now."""
+    if task_folder(root) is None or all(f.startswith("agent-workspace/") for f in files):
+        return
+    found = commit_problems(root)
+    if found:
+        fail("ISSUES.tsv has rows to settle before a code commit:\n- " + "\n- ".join(found))
+    found = unreviewed_code(root, files)
+    if found:
+        fail("not reviewed, or changed after the review (run turng-flow:round-review, part B): " + ", ".join(found))
+
+
 def push(root: Path, branch: str) -> None:
     out = subprocess.run(["git", "push", "-u", "origin", branch], cwd=root, capture_output=True, text=True)
     if out.returncode != 0:
@@ -167,6 +183,8 @@ def main() -> None:
         if rel.startswith(VERIFY) and not args["verify_audited"]:
             fail(f"{rel} is in {VERIFY}: run turng-flow:verify-audit, then add --verify-audited.")
 
+    if args["area"] == "code":
+        check_issue_gate(root, files)
     run_checks(root, args["area"])
     if args["branch"] and args["branch"] != branch:
         git(root, "switch", "-c", args["branch"])
