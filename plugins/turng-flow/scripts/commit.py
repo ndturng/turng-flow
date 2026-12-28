@@ -14,7 +14,7 @@ code: everything else. Runs the "check" command of agent-workspace/turng-flow.js
       On a task branch it also refuses while ISSUES.tsv has a row not closed or a small row not confirmed
       by the owner, or a code file differs from what turng-flow:round-review checked.
 Every form refuses the default branch; --branch creates a new branch from it. Only the named files are
-committed, then the branch is pushed. The owner merges pull requests.
+committed, then the branch is pushed. Pull requests are merged by the owner, or by merge.py while the owner's switch is on.
 A task's decisions.tsv is committed even when git ignores it (the pstack logger adds it to info/exclude),
 because git status never lists an ignored file.
 """

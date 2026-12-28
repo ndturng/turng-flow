@@ -69,11 +69,18 @@ SHELL_WRITES = re.compile(
 # Committing and pushing go through commit.py (rule 8); typed directly, they are blocked in both modes.
 DIRECT_COMMIT = re.compile(WORD_START + r"git\s+(?:-[cC]\s+\S+\s+|--\S+\s+)*(?:commit|push)" + WORD_END
                            + r"|" + WORD_START + r"gh\s+pr\s+merge" + WORD_END)
+# The other ways to merge on GitHub; the address is often quoted, so quoted text is read too.
+API_MERGE = re.compile(r"\b(?:gh\s+api|curl|wget)\b[^\n]*(?:/pulls/[^/\s]+/merge\b|/merges\b|mergePullRequest|"
+                       r"enablePullRequestAutoMerge|mergeBranch)", re.S)
+# The file that holds the switch, and the function that writes it.
+SWITCH_WRITE = re.compile(r"auto-merge\.json|\bset_switch\b")
+SWITCH_DENIED = ("turng-flow: only the owner turns the auto-merge switch on or off, with /turng-flow:auto-merge. "
+                 "To read it, run merge.py status.")
 # A call of the plugin's own commit.py or switch.py: group 1 is the script path, group 2 the rest of the call.
 FLOW_SCRIPT = re.compile(r"^\s*(?:\w+=\S*\s+)*python3?(?:\s+-[A-Za-z]+)*\s+(\"[^\"]+\"|'[^']+'|\S+)\s*(.*)$", re.S)
 # Any run of a script named as in FLOW_SCRIPTS; a run that flow_script_call does not accept is denied.
-FLOW_SCRIPTS = ("commit.py", "switch.py", "issues.py")
-FLOW_RUN = re.compile(r"python3?\b[^;&|\n]*\b(?:commit|switch|issues)\.py\b")
+FLOW_SCRIPTS = ("commit.py", "switch.py", "issues.py", "merge.py")
+FLOW_RUN = re.compile(r"python3?\b[^;&|\n]*\b(?:commit|switch|issues|merge)\.py\b")
 SCRIPTS_DIR = Path(__file__).resolve().parent
 ISSUE_LOG = "agent-workspace/tasks/*/ISSUES.tsv"
 ISSUE_LOG_DENIED = (f"turng-flow: ISSUES.tsv changes only through python3 \"{SCRIPTS_DIR / 'issues.py'}\" "
@@ -417,9 +424,11 @@ def main() -> None:
         block_on_open_questions("spawning a subagent")
         return
 
-    if tool == "Skill" and mode == "plan":
+    if tool == "Skill":
         skill = str(tool_input.get("skill", ""))
-        if not skill.startswith("turng-flow:"):
+        if skill == "turng-flow:auto-merge":
+            deny(SWITCH_DENIED)
+        if mode == "plan" and not skill.startswith("turng-flow:"):
             deny(f"turng-flow plan mode: the agent does not run other plugins' skills ({skill}) in plan mode. "
                  "Continue the discussion with the owner; the owner can still run a skill by typing its command.")
         return
@@ -435,10 +444,14 @@ def main() -> None:
             deny("turng-flow: the agent changes the mode only with switch.py plan|work, which checks the conditions.")
         if AGENT_ENV in command:
             deny(f"turng-flow: {AGENT_ENV} is set only by this hook; run issues.py without it.")
+        if SWITCH_WRITE.search(command) and not in_plugin_repo():
+            deny(SWITCH_DENIED)
         call = flow_script_call(command)
         if call:
             name, rest = call
-            if name == "issues.py":
+            if name == "merge.py" and first_shell_word(rest) == "switch":
+                deny(SWITCH_DENIED)
+            if name in ("issues.py", "merge.py"):
                 pass_agent_id(command, tool_input, str(data.get("agent_id") or ""))
                 return
             if name == "commit.py" and first_shell_word(rest) == "docs":
@@ -448,15 +461,17 @@ def main() -> None:
                               data.get("transcript_path"))
             return
         if FLOW_RUN.search(unquoted):
-            deny("turng-flow: run commit.py, switch.py and issues.py alone, by their absolute path, with no pipe, "
+            deny("turng-flow: run commit.py, switch.py, issues.py and merge.py alone, by their absolute path, with no pipe, "
                  f"redirect to a file, backtick, or command substitution; `cd <dir> &&` before it is fine. Forms: python3 "
                  f"\"{SCRIPTS_DIR / 'commit.py'}\" docs|code -m \"<message>\" <paths...> (or push); python3 "
                  f"\"{SCRIPTS_DIR / 'switch.py'}\" plan|work; python3 \"{SCRIPTS_DIR / 'issues.py'}\" <command> ....")
-        typed = direct_commit(command)
+        api = [s for s in segments(strip_cat_heredocs(command)) if API_MERGE.search(s) and not SEARCH_TOOL.match(s)]
+        typed = direct_commit(command) or ("a merge through the GitHub API" if api else None)
         if typed:
             deny(f"turng-flow: `{typed}` typed directly is blocked (rule 8). Commit and push with "
                  f"python3 \"{SCRIPTS_DIR / 'commit.py'}\" docs|code -m \"<message>\" <paths...>; "
-                 "the owner merges pull requests.")
+                 "a pull request is merged by the owner, or with the skill turng-flow:merge-pr while the owner's "
+                 "auto-merge switch is on.")
         sign = write_sign(command)
         if not sign:
             return
