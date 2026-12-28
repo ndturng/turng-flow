@@ -294,6 +294,11 @@ class Verdict(Merge):
     def test_refused_for_another_commit(self):
         self.assertIn("current commit", self.verdict("v1", self.sha("main")))
 
+    def test_a_pass_after_a_fail_on_the_same_commit_is_refused(self):
+        self.merge("verdict", "fail", "--commit", self.sha(), "--evidence", "wrong total", agent="v1")
+        self.agent("v2", "verify this")
+        self.assertIn("already has the verdict fail", self.verdict("v2"))
+
     def test_a_subagent_cannot_merge(self):
         self.ready()
         self.assertIn("REFUSED", self.merge("merge", agent="v1", status=1))
@@ -364,6 +369,56 @@ class AfterTheMerge(Merge):
         self.ready()
         self.gh_state(refuse=True)
         self.not_merged("GitHub did not merge")
+        self.assertIn("is: on", self.switch())
+
+    def lag(self, reads):
+        """GitHub shows a merged pull request as open for this many reads."""
+        old = '    p = s["prs"][a[2]]\n    print('
+        self.assertIn(old, FAKE_GH)
+        (self.root / "bin/gh").write_text(FAKE_GH.replace(
+            old, '    p = s["prs"][a[2]]\n    if s.get("lag"): s["lag"] -= 1; save(); p = p | {"state": "OPEN", "commit": None}\n'
+                 '    print('))
+        self.gh_state(lag=reads)
+
+    def test_a_merge_that_github_shows_late_is_confirmed(self):
+        self.ready()
+        self.lag(1)
+        self.assertIn("merged pull request 1", self.go())
+
+    def test_an_accepted_merge_that_stays_open_is_unconfirmed(self):
+        self.ready()
+        self.lag(99)
+        self.assertIn("cannot be confirmed", self.go(status=3))
+        self.gh_state(lag=0)
+        self.assertIn("merged pull request 1", self.go())
+
+    def test_a_refused_revert_stays_an_incident_and_can_be_continued(self):
+        self.break_main()
+        fake = self.root / "bin/gh"
+        fake.write_text(FAKE_GH.replace('or s.get("refuse")', 'or a[2] == "2"'))
+        self.assertIn("main is still broken", self.go(status=3))
+        fake.write_text(FAKE_GH)
+        self.assertIn("INCIDENT HANDLED", self.go(status=3))
+        self.assertEqual(self.remote_file("app.py"), "one\n")
+
+    def test_a_pull_request_cannot_change_the_check_or_the_revert_of_itself(self):
+        self.break_main(**{"agent-workspace/turng-flow.json": json.dumps(
+            {"check": "true", "data_paths": [], "revert_keep": ["*"]})})
+        self.assertIn("INCIDENT HANDLED", self.go(status=3))
+        self.assertEqual(self.remote_file("app.py"), "one\n")
+
+    def test_refused_when_the_default_branch_moves_and_is_fetched_during_the_check(self):
+        self.run_cmd("git", "switch", "-q", "main")
+        move = ('if test -e "$HOME/race"; then rm "$HOME/race"; c=$(git -c user.name=T -c user.email=t@example.invalid '
+                'commit-tree "origin/main^{tree}" -p origin/main -m other); git push -q origin "$c:refs/heads/main"; '
+                'git fetch -q origin +main:refs/remotes/origin/main; fi')
+        self.write("agent-workspace/turng-flow.json", json.dumps({"check": move, "data_paths": []}))
+        self.save("check that moves main")
+        self.run_cmd("git", "push", "-q", "origin", "main")
+        self.run_cmd("git", "switch", "-q", "fix-1")
+        self.ready()
+        (self.root / "race").write_text("")
+        self.not_merged("main moved")
         self.assertIn("is: on", self.switch())
 
 

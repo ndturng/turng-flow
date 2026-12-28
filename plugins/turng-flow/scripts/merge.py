@@ -41,6 +41,7 @@ RECORDS = "agent-workspace/*"
 OWNER = "owner command"
 INCIDENT = "incident"
 POLL_SECONDS = 15
+CONFIRM_TRIES, CONFIRM_SECONDS = 4, 2
 
 
 class Unknown(Exception):
@@ -312,6 +313,10 @@ def record_verdict(root: Path, d: Path, args, agent: str) -> None:
         fail(f"REFUSED: the current commit is {head}; verify that one and pass its full id.")
     if not args.evidence.strip():
         fail("REFUSED: --evidence is empty.")
+    earlier = verdict_for(d, head)
+    if args.result == "pass" and earlier and earlier["result"] == "fail":
+        fail(f"REFUSED: {head[:12]} already has the verdict fail. Fix the finding in a new commit; when the finding is "
+             "wrong, the owner merges the pull request.")
     record = {"result": args.result, "commit": head, "data": args.data, "evidence": args.evidence, "agent": agent,
               "time": now()}
     with (d / "merge-verdicts.jsonl").open("a", encoding="utf-8") as fh:
@@ -334,6 +339,7 @@ def merge(root: Path, d: Path, minutes: float) -> None:
     if branch == default:
         fail(f"{branch} is the default branch.")
     fetch(root, default, branch)
+    known = git(root, "rev-parse", f"origin/{default}")
     found = local_problems(root, d, branch, default)
     head = git(root, "rev-parse", "HEAD")
     pr = open_pr(root, branch, default)
@@ -347,29 +353,51 @@ def merge(root: Path, d: Path, minutes: float) -> None:
     if state != "passed":
         fail(f"not merged. CI on {head[:12]} is {state}: {detail}", 2 if state in ("running", "none") else 1)
     # A check that cannot pass on this machine would look like a broken merge afterwards.
-    if not run_check(root, settings(root, f"origin/{default}")["check"]):
+    if not run_check(root, settings(root, known)["check"]):
         fail("not merged. The project's check command fails on this branch.")
     send_merge(root, d, {"kind": "merge", "pr": pr["number"], "branch": branch, "default": default, "head": head,
-                         "wait": minutes})
+                         "wait": minutes, "base": known, "rules": known})
 
 
 def send_merge(root: Path, d: Path, p: dict) -> None:
     """Ask GitHub for the merge, then confirm it. The pending file is written first: after a cut-off, the next
-    run reads from GitHub what happened."""
-    known = git(root, "rev-parse", f"origin/{p['default']}")
+    run reads from GitHub what happened. p["base"] is the default branch as it was before the conditions were
+    checked; p["rules"] is the commit whose settings judge the merge, so a pull request cannot change them."""
     fetch(root, p["default"])
-    if git(root, "rev-parse", f"origin/{p['default']}") != known:
-        fail(f"not merged. {p['default']} moved while the conditions were checked; run merge.py ready again.")
-    p |= {"stage": "merging", "base": known}
+    if git(root, "rev-parse", f"origin/{p['default']}") != p["base"]:
+        again = "ready" if p["kind"] == "merge" else "merge"
+        fail(f"not merged. {p['default']} moved while the conditions were checked; run merge.py {again} again.")
+    p["stage"] = "merging"
     if p["kind"] == "merge" and not is_on(d):
         fail("not merged. The switch was turned off in the meantime.")
     write_json(pending_file(d), p)
     sent = None
     try:
         gh(root, "pr", "merge", str(p["pr"]), "--merge", "--match-head-commit", p["head"])
+        p["accepted"] = True
+        write_json(pending_file(d), p)
     except Unknown as error:  # it may still have merged; confirm reads the real state
         sent = str(error)
     confirm(root, d, p, sent)
+
+
+def view_merge(root: Path, number) -> dict:
+    """The state of the pull request. GitHub can still show OPEN shortly after a merge, so OPEN is read again."""
+    for left in reversed(range(CONFIRM_TRIES)):
+        view = gh_json(root, "pr", "view", str(number), "--json", "state,mergeCommit,headRefOid,baseRefName")
+        if view.get("state") != "OPEN" or not left:
+            return view
+        time.sleep(CONFIRM_SECONDS)
+
+
+def not_merged(d: Path, p: dict, reason: str) -> None:
+    log(d, p["pr"], p["kind"], p["head"], "not merged", reason)
+    if p.get("incident"):
+        write_json(pending_file(d), p["incident"])
+        fail(f"INCIDENT: {p['default']} is still broken: GitHub did not merge the revert, pull request {p['pr']}: {reason}\n"
+             "Report this to the owner first. `merge.py merge` tries the revert again.", 3)
+    pending_file(d).unlink(missing_ok=True)
+    fail(f"GitHub did not merge pull request {p['pr']}: {reason}")
 
 
 def unconfirmed(d: Path, p: dict, reason: str) -> None:
@@ -383,11 +411,11 @@ def unconfirmed(d: Path, p: dict, reason: str) -> None:
 def confirm(root: Path, d: Path, p: dict, sent: str | None = None) -> None:
     default, base = p["default"], f"origin/{p['default']}"
     try:
-        view = gh_json(root, "pr", "view", str(p["pr"]), "--json", "state,mergeCommit,headRefOid,baseRefName")
+        view = view_merge(root, p["pr"])
+        if view.get("state") == "OPEN" and p.get("accepted"):
+            raise Unknown("GitHub accepted the merge but still shows the pull request as open")
         if view.get("state") in ("OPEN", "CLOSED"):
-            pending_file(d).unlink(missing_ok=True)
-            log(d, p["pr"], p["kind"], p["head"], "not merged", sent or view["state"])
-            fail(f"GitHub did not merge pull request {p['pr']}: {sent or view['state']}")
+            not_merged(d, p, sent or view["state"])
         commit = (view.get("mergeCommit") or {}).get("oid")
         if view.get("state") != "MERGED" or not commit:
             raise Unknown(f"GitHub reports {view.get('state')} without a merge commit")
@@ -404,7 +432,7 @@ def confirm(root: Path, d: Path, p: dict, sent: str | None = None) -> None:
     problem = None
     if not same:
         problem = f"{default} does not hold exactly the verified content"
-    elif not run_check(root, settings(root, base).get("check") or "false"):
+    elif not run_check(root, settings(root, p.get("rules", base)).get("check") or "false"):
         problem = f"the check command fails on {default} after the merge"
     if problem is None:
         pending_file(d).unlink(missing_ok=True)
@@ -482,8 +510,8 @@ def build_revert(root: Path, default: str, number, commit: str, keep: list[str])
     return branch, git(root, "rev-parse", branch), not differs
 
 
-def publish_revert(root: Path, default: str, number, commit: str) -> tuple[dict, str, str, bool]:
-    keep = [RECORDS, *settings(root, f"origin/{default}").get("revert_keep", [])]
+def publish_revert(root: Path, default: str, number, commit: str, rules: str) -> tuple[dict, str, str, bool]:
+    keep = [RECORDS, *settings(root, rules).get("revert_keep", [])]
     branch, head, equal = build_revert(root, default, number, commit, keep)
     git(root, "push", "-u", "origin", branch)
     pr = open_pr(root, branch, default)
@@ -506,7 +534,9 @@ def revert_incident(root: Path, d: Path, p: dict, minutes: float) -> None:
 
     try:
         fetch(root, default)
-        pr, branch, head, equal = publish_revert(root, default, number, p["merge"])
+        known = git(root, "rev-parse", f"origin/{default}")
+        rules = p.get("rules", known)
+        pr, branch, head, equal = publish_revert(root, default, number, p["merge"], rules)
         if not equal:
             stop(f"the revert {pr['url']} is not equal to the code before the merge, so it needs a verifier")
         if switch_state(d).get("set_by") == OWNER and not is_on(d):
@@ -522,7 +552,7 @@ def revert_incident(root: Path, d: Path, p: dict, minutes: float) -> None:
     if state != "passed":
         fail(f"the revert {pr['url']} waits for CI ({state}: {detail}). Run merge.py merge to continue.", 2)
     send_merge(root, d, {"kind": "revert", "of": number, "pr": pr["number"], "branch": branch, "default": default,
-                         "head": head})
+                         "head": head, "base": known, "rules": rules, "incident": p})
 
 
 def revert(root: Path, d: Path, number: int) -> None:
@@ -537,7 +567,7 @@ def revert(root: Path, d: Path, number: int) -> None:
     if not git_ok(root, "rev-parse", "--verify", "--quiet", f"{commit}^2"):
         fail(f"pull request {number} was not merged with a merge commit; revert it by hand.")
     try:
-        pr, branch, _, equal = publish_revert(root, default, number, commit)
+        pr, branch, _, equal = publish_revert(root, default, number, commit, f"origin/{default}")
     except CannotRevert as error:
         fail(f"cannot revert pull request {number}: {error}\nPropose a fix, or a revert of the whole chain.")
     log(d, number, "revert", "-", "opened", pr["url"])
