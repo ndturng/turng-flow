@@ -18,6 +18,7 @@ def save(): store.write_text(json.dumps(s))
 def git(*a): return subprocess.run(["git", *a], cwd=remote, check=True, capture_output=True, text=True).stdout.strip()
 def opt(name): return a[a.index(name) + 1]
 a = sys.argv[1:]
+if os.environ.get("GH_TOKEN") != "github_pat_test": sys.exit("fake gh: not the token of this repository")
 with (home / "gh.log").open("a") as fh: fh.write(" ".join(a) + "\n")
 if a[:2] == ["pr", "list"]:
     print(json.dumps([{"number": int(n), "url": f"https://example.invalid/{n}", "headRefOid": git("rev-parse", p["head"])}
@@ -36,11 +37,17 @@ elif a[:2] == ["pr", "merge"]:
     p["commit"] = git("-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit-tree", tree, "-p", main, "-p", head,
                       "-m", f"Merge pull request #{a[2]}")
     git("update-ref", "refs/heads/main", p["commit"]); p["state"] = "MERGED"; save()
-elif a[0] == "api" and "check-runs" in a[1]:
-    runs = s["checks"]
-    print(json.dumps({"total_count": len(runs), "check_runs": runs}))
+elif a[0] == "api" and "/actions/runs?head_sha=" in a[1]:
+    # As on GitHub, a run whose only job was skipped or failed quietly can still report success.
+    done = all(c["status"] == "completed" for c in s["checks"])
+    runs = [{"id": 7, "name": "CI", "status": "completed" if done else "in_progress",
+             "conclusion": "success" if done else None}] if s["checks"] else []
+    print(json.dumps({"total_count": len(runs), "workflow_runs": runs}))
+elif a[0] == "api" and "/actions/runs/7/jobs" in a[1]:
+    print(json.dumps({"total_count": len(s["checks"]) + s.get("unseen_jobs", 0), "jobs": s["checks"]}))
 elif a[0] == "api" and "/status" in a[1]:
-    print(json.dumps({"total_count": 0, "statuses": []}))
+    statuses = s.get("statuses", [])
+    print(json.dumps({"total_count": len(statuses), "statuses": statuses}))
 else:
     sys.exit("fake gh: unknown call " + " ".join(a))
 '''
@@ -57,6 +64,8 @@ class Merge(Base):
         (bin_dir / "gh").chmod(0o755)
         self.env["PATH"] = f"{bin_dir}:{self.env['PATH']}"
         self.gh_state(prs={}, checks=GREEN)
+        (self.root / "token").write_text("github_pat_test\n")
+        self.run_cmd("git", "config", "--local", "turng-flow.tokenfile", str(self.root / "token"))
         # The check fails on main only when broken.flag is there, so a merge can break main after a green branch.
         check = 'test ! -e broken.flag || test "$(git branch --show-current)" != main'
         self.write("agent-workspace/turng-flow.json", json.dumps(
@@ -151,6 +160,22 @@ class Conditions(Merge):
         self.ready()
         self.gh_state(checks=RED)
         self.not_merged("is failed")
+
+    def test_refused_when_another_ci_service_failed(self):
+        self.ready()
+        self.gh_state(statuses=[{"context": "other-ci", "state": "failure"}])
+        self.not_merged("other-ci: failure")
+
+    def test_refused_when_not_every_ci_job_could_be_read(self):
+        self.ready()
+        self.gh_state(unseen_jobs=1)
+        self.not_merged("could be read")
+
+    def test_refused_without_a_token_even_when_the_machine_is_logged_in(self):
+        self.ready()
+        self.run_cmd("git", "config", "--local", "--unset", "turng-flow.tokenfile")
+        self.env["GH_TOKEN"] = "github_pat_test"
+        self.not_merged("no GitHub token")
 
     def test_refused_when_no_ci_check_ran(self):
         self.ready()
