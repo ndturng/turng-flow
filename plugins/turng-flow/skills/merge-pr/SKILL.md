@@ -22,7 +22,7 @@ Purpose: merge the right code, and keep every merge easy to undo. `merge.py` doe
 - No question is open, no row of `ISSUES.tsv` is unsettled, and `round-review` covers the code.
 - The branch contains the latest default branch.
 - The verdict is `pass`, from a subagent that wrote no code, for this exact commit.
-- Every CI check passed on this exact commit. No check, or an unknown state, counts as not passed.
+- Every GitHub Actions job and every commit status passed on this exact commit. No check, or an unknown state, counts as not passed. Checks that another app reports only through GitHub's Checks API are not seen.
 - When a file in `data_paths` changed, the verdict says `additive`.
 
 It merges with a merge commit, and GitHub refuses the merge when the commit is no longer the verified one. It never uses `--auto`, `--admin`, squash, or a force push.
@@ -45,6 +45,13 @@ When later pull requests changed the same code, the revert stops and lists them.
 - A revert returns code, not data. A pull request that deletes or changes existing data is never merged by the agent; the owner decides.
 - A revert does not correct results that were already calculated or exported.
 - The guard hook stops mistakes. It is not a security boundary, because the agent runs under the owner's account.
+- The token limits which repository can be changed, not who uses it. Any program of the owner's account can read the token file, and the token can push even while the switch is off.
+
+## GitHub access
+
+Each repository has its own fine-grained token, limited to that repository. The owner saves it by running `repo_token.py set` in a terminal, in the repository. Never ask for the token in the chat, never read or print the token file, and never run `gh auth login`.
+
+Permissions of the token: Contents and Pull requests, read and write; Actions and Commit statuses, read. Do not add Workflows, the permission to edit the CI definition: the owner pushes a change to `.github/workflows/`.
 
 ## Project settings, in `agent-workspace/turng-flow.json`
 

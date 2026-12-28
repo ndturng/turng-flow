@@ -12,7 +12,7 @@
 A merge that was cut off is kept in .turng-flow/merge-pending.json; `merge.py merge` finishes it first.
 The settings "check", "data_paths" and "revert_keep" are read from the default branch, so a pull request cannot
 change the settings that judge it. "data_paths" must be there; use [] for a project with no database.
-Every GitHub call goes through `gh`. Needs git 2.38 or newer.
+Every GitHub call goes through `gh`, with the token of this repository only (repo_token.py). Needs git 2.38 or newer.
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from issues import MAIN, agent_brief, agent_transcript, commit_problems, unrevie
 from issues import AGENT_ENV  # noqa: E402
 from mode import project_root, state_dir  # noqa: E402
 from questions import open_questions, task_folder  # noqa: E402
+from repo_token import NoToken, gh_env  # noqa: E402
 
 CONFIG = "agent-workspace/turng-flow.json"
 RECORDS = "agent-workspace/*"
@@ -75,7 +76,9 @@ def paths(cwd: Path, *args: str) -> list[str]:
 
 def gh(cwd: Path, *args: str) -> str:
     try:
-        out = run(cwd, "gh", *args)
+        out = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, env=gh_env(cwd))
+    except NoToken as error:
+        raise Unknown(str(error)) from None
     except FileNotFoundError:
         raise Unknown("the GitHub command line tool `gh` is not installed") from None
     if out.returncode != 0:
@@ -168,13 +171,20 @@ def verdict_for(d: Path, commit: str) -> dict | None:
 
 
 def ci_state(root: Path, sha: str) -> tuple[str, str]:
-    """("passed" | "running" | "failed" | "none", detail) of the checks on exactly this commit."""
-    listed = gh_json(root, "api", f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs?per_page=100")
-    statuses = gh_json(root, "api", f"repos/{{owner}}/{{repo}}/commits/{sha}/status?per_page=100")
+    """("passed" | "running" | "failed" | "none", detail) of the checks on exactly this commit.
+    A fine-grained token cannot read GitHub's Checks API, so GitHub Actions is read directly: each run and each of
+    its jobs, because a run with a skipped job still reports success. Commit statuses cover other CI services."""
+    api = "repos/{owner}/{repo}"
+    listed = gh_json(root, "api", f"{api}/actions/runs?head_sha={sha}&per_page=100")
+    statuses = gh_json(root, "api", f"{api}/commits/{sha}/status?per_page=100")
     try:
-        checks = [(c["name"], c["conclusion"] if c["status"] == "completed" else "running") for c in listed["check_runs"]]
+        found, total = list(listed["workflow_runs"]), listed["total_count"] + statuses["total_count"]
+        for workflow in listed["workflow_runs"]:
+            jobs = gh_json(root, "api", f"{api}/actions/runs/{workflow['id']}/jobs?per_page=100")
+            found += jobs["jobs"]
+            total += jobs["total_count"]
+        checks = [(c["name"], c["conclusion"] if c["status"] == "completed" else "running") for c in found]
         checks += [(s["context"], "running" if s["state"] == "pending" else s["state"]) for s in statuses["statuses"]]
-        total = listed["total_count"] + statuses["total_count"]
     except (KeyError, TypeError):
         raise Unknown("GitHub's answer about the CI checks has an unexpected form") from None
     if total != len(checks):
